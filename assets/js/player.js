@@ -69,7 +69,7 @@ async function init() {
       return;
     }
     // Update page title
-    document.title = `${channel.name} — Open IPTV`;
+    document.title = `${channel.name} | Open IPTV`;
     // Populate UI
     populateHeader(channel);
     populateInfoPanel(channel);

@@ -4,13 +4,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description"
-    content="Open IPTV — Free live TV channel browser. Watch thousands of channels worldwide, organized by category. No subscription required." />
-  <meta property="og:title" content="Open IPTV — Free Live TV" />
-  <meta property="og:description"
-    content="Browse and watch thousands of free live TV channels organized by category." />
+  <meta name="description" content="A free, open-source web-based IPTV player for your live TV playlists." />
+  <meta property="og:title" content="Open IPTV | Web Player" />
+  <meta property="og:description" content="A free, open-source web-based IPTV player for your live TV playlists." />
   <meta property="og:type" content="website" />
-  <title>Open IPTV — Free Live TV</title>
+  <meta property="og:url" content="https://github.com/moefqy/open-iptv" />
+  <meta property="og:site_name" content="Open IPTV" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Open IPTV | Web Player" />
+  <meta name="twitter:description" content="A free, open-source web-based IPTV player for your live TV playlists." />
+  <title>Open IPTV | Web Player</title>
   <!-- Favicon -->
   <link rel="icon" type="image/x-icon" href="/assets/img/favicon.ico" />
   <link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png" />
@@ -22,13 +25,34 @@
   <!-- Stylesheets -->
   <link rel="stylesheet" href="/assets/css/main.css" />
   <link rel="stylesheet" href="/assets/css/components.css" />
+
+  <!-- Structured Data for SEO Sitelinks -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "WebSite",
+    "url": "https://iptv.moefqy.com/",
+    "name": "Open IPTV",
+    "description": "Browse and watch thousands of free live TV channels worldwide.",
+    "publisher": {
+      "@type": "Person",
+      "name": "A Muh Mufqi Zuhudi",
+      "url": "https://moefqy.com"
+    },
+    "potentialAction": {
+      "@type": "SearchAction",
+      "target": "https://iptv.moefqy.com/?search={search_term_string}",
+      "query-input": "required name=search_term_string"
+    }
+  }
+  </script>
 </head>
 
 <body>
   <!-- App Header -->
   <header class="app-header" role="banner">
     <!-- Logo -->
-    <a href="index.html" class="logo-wrap" aria-label="Open IPTV — Home">
+    <a href="index.html" class="logo-wrap" aria-label="Open IPTV | Home">
       <img src="/assets/img/apple-touch-icon.png" alt="Open IPTV logo" width="36" height="36" />
       <span class="logo-text">Open IPTV</span>
     </a>
