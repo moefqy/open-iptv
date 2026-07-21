@@ -11,7 +11,7 @@ A free, open-source IPTV channel browser and player built with pure HTML, CSS, a
 - **Advanced Filtering**: Automatically parses channel qualities (UHD, FHD, HD, SD), countries, and categories for easy filtering and real-time search.
 - **Live Stream Player**: HLS.js-powered live stream player on a dedicated page.
 - **Premium Design**: Beautiful, modern aesthetic with dynamic micro-animations and system-aware light/dark themes.
-- **Companion Extension**: Enhance your experience with the [Open IPTV Companion Extension](#) to resolve cross-origin (CORS) playback restrictions and load custom XMLTV guides for real-time schedules.
+- **Companion Extension**: Enhance your experience with the [Open IPTV Companion Extension](https://github.com/moefqy/open-iptv-companion-extension) to resolve cross-origin (CORS) playback restrictions and load custom XMLTV guides for real-time schedules.
 - **Zero Build Step**: Pure static files with no complex build processes.
 
 ## How to use?
