@@ -259,6 +259,42 @@ function renderPagination(container, total, current, onPage) {
   }
   // Next button
   frag.appendChild(createPageBtn('', current >= total, () => onPage(current + 1), 'Next page', true, 'fa-chevron-right'));
+  
+  // Jump to page group
+  const jumpGroup = document.createElement('div');
+  jumpGroup.className = 'page-jump-group';
+
+  const jumpInput = document.createElement('input');
+  jumpInput.type = 'number';
+  jumpInput.className = 'page-jump-input';
+  jumpInput.placeholder = 'Page';
+  jumpInput.min = 1;
+  jumpInput.max = total;
+  jumpInput.title = `Jump to page (1 - ${total})`;
+
+  const jumpBtn = document.createElement('button');
+  jumpBtn.className = 'page-jump-btn';
+  jumpBtn.textContent = 'Go';
+  jumpBtn.type = 'button';
+
+  const handleJump = () => {
+    const pageNum = parseInt(jumpInput.value, 10);
+    if (!isNaN(pageNum) && pageNum >= 1 && pageNum <= total) {
+      onPage(pageNum);
+    } else {
+      jumpInput.value = '';
+    }
+  };
+
+  jumpInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') handleJump();
+  });
+  jumpBtn.addEventListener('click', handleJump);
+
+  jumpGroup.appendChild(jumpInput);
+  jumpGroup.appendChild(jumpBtn);
+  frag.appendChild(jumpGroup);
+
   container.appendChild(frag);
 }
 function createPageBtn(label, disabled, onClick, ariaLabel, isIcon = false, iconClass = null, isActive = false) {
