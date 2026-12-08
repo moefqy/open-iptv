@@ -2,7 +2,7 @@
 import { initTheme, toggleTheme } from './theme.js';
 import { getInitials, escHtml, showToast, isSafeImageUrl } from './ui.js';
 import { formatCategory } from './channels.js';
-import { getPlaylists, fetchAndParseM3U } from './playlist.js';
+import { getPlaylists, loadPlaylistChannels } from './playlist.js';
 import { isFavorite, toggleFavorite, getFavorites, makeFavoriteKey } from './favorites.js';
 // DOM References
 const $ = id => document.getElementById(id);
@@ -120,11 +120,11 @@ function findChannelBySlug(channels, channelSlug) {
   const legacySlug = name => (name || 'unknown').replace(/[^a-z0-9\s]/gi, '').trim().replace(/\s+/g, '_').toLowerCase();
   return channels.find(ch => ch.slug === channelSlug) || channels.find(ch => legacySlug(ch.name) === channelSlug) || null;
 }
-// Fetch and cache channels for a playlist in memory
+// Fetch or read and cache channels for a playlist in memory
 async function getPlaylistChannels(playlist) {
-  if (!playlist?.url) return [];
+  if (!playlist || (playlist.source !== 'local' && !playlist.url)) return [];
   if (playlistCache.has(playlist.id)) return playlistCache.get(playlist.id);
-  const chs = await fetchAndParseM3U(playlist.url);
+  const chs = await loadPlaylistChannels(playlist);
   playlistCache.set(playlist.id, chs);
   return chs;
 }
@@ -1119,7 +1119,7 @@ async function init() {
     let resolvedPlaylist = null;
     if (isCustomRoute) {
       resolvedPlaylist = findPlaylistByKey(playlistKey);
-      if (resolvedPlaylist && resolvedPlaylist.url) {
+      if (resolvedPlaylist && (resolvedPlaylist.url || resolvedPlaylist.source === 'local')) {
         allChannels = await getPlaylistChannels(resolvedPlaylist).catch(() => []);
       } else {
         const msg = playlistKey.startsWith('playlist-')

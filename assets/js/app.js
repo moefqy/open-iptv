@@ -1,7 +1,7 @@
 // app.js — Home page entry point
 import { initTheme, toggleTheme } from './theme.js';
 import { getCategories, getCountries, getQualities, filterChannels, paginate } from './channels.js';
-import { getPlaylists, addPlaylist, updatePlaylist, deletePlaylist, fetchAndParseM3U } from './playlist.js';
+import { getPlaylists, addPlaylist, updatePlaylist, deletePlaylist, fetchAndParseM3U, parseM3U, loadPlaylistChannels, saveLocalPlaylistContent } from './playlist.js';
 import { makeFavoriteKey, getFavorites, toggleFavorite, countPlaylistFavorites, removePlaylistFavorites } from './favorites.js';
 import { renderChannelGrid, renderFilterUI, renderPagination, updateStatsBar, showSkeletons, showErrorState, showToast, escHtml } from './ui.js';
 // App State
@@ -56,6 +56,14 @@ const DOM = {
   playlistClose: $('playlist-close'),
   playlistName: $('playlist-name-input'),
   playlistInput: $('playlist-url-input'),
+  playlistSourceUrlTab: $('playlist-source-url-tab'),
+  playlistSourceFileTab: $('playlist-source-file-tab'),
+  playlistUrlGroup: $('playlist-url-group'),
+  playlistFileGroup: $('playlist-file-group'),
+  playlistFileInput: $('playlist-file-input'),
+  playlistFileDropzone: $('playlist-file-dropzone'),
+  playlistFileLabel: $('playlist-file-label'),
+  playlistFileMeta: $('playlist-file-meta'),
   playlistSave: $('playlist-save-btn'),
   playlistCancel: $('playlist-cancel-btn'),
   playlistListView: $('playlist-list-view'),
@@ -64,6 +72,8 @@ const DOM = {
   addNewPlaylistBtn: $('add-new-playlist-btn'),
   playlistIdInput: $('playlist-id-input'),
 };
+let playlistSourceMode = 'url';
+let selectedLocalFile = null;
 // Init
 async function fetchUserCountry() {
   let uc = sessionStorage.getItem('open-iptv-user-country');
@@ -136,6 +146,55 @@ function isValidHttpUrl(str) {
     return false;
   }
 }
+// Format a byte size into a compact readable string
+function formatFileSize(bytes) {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+// Switch between URL and Local File input tabs in the playlist form
+function setPlaylistSourceMode(mode) {
+  playlistSourceMode = mode === 'local' ? 'local' : 'url';
+  const isLocal = playlistSourceMode === 'local';
+  if (DOM.playlistSourceUrlTab) {
+    DOM.playlistSourceUrlTab.classList.toggle('active', !isLocal);
+    DOM.playlistSourceUrlTab.setAttribute('aria-selected', String(!isLocal));
+  }
+  if (DOM.playlistSourceFileTab) {
+    DOM.playlistSourceFileTab.classList.toggle('active', isLocal);
+    DOM.playlistSourceFileTab.setAttribute('aria-selected', String(isLocal));
+  }
+  if (DOM.playlistUrlGroup) DOM.playlistUrlGroup.hidden = isLocal;
+  if (DOM.playlistFileGroup) DOM.playlistFileGroup.hidden = !isLocal;
+}
+// Update the local file dropzone text and state
+function updateLocalFileDropzone(fileName = '', fileSize = 0) {
+  if (!DOM.playlistFileDropzone || !DOM.playlistFileLabel || !DOM.playlistFileMeta) return;
+  if (fileName) {
+    DOM.playlistFileDropzone.classList.add('has-file');
+    DOM.playlistFileLabel.textContent = fileName;
+    DOM.playlistFileMeta.textContent = fileSize > 0
+      ? `${formatFileSize(fileSize)} · Click or drop to replace`
+      : 'Click or drop a file to replace';
+  } else {
+    DOM.playlistFileDropzone.classList.remove('has-file');
+    DOM.playlistFileLabel.textContent = 'Choose .m3u / .m3u8 file';
+    DOM.playlistFileMeta.textContent = 'or drag and drop here';
+  }
+}
+// Validate and stage a picked or dropped local M3U file
+function handleSelectedLocalFile(file) {
+  if (!file) return;
+  if (file.size > 25 * 1024 * 1024) {
+    showToast('File is too large (max 25 MB)', 'error');
+    return;
+  }
+  selectedLocalFile = file;
+  updateLocalFileDropzone(file.name, file.size);
+  if (DOM.playlistName && !DOM.playlistName.value.trim()) {
+    DOM.playlistName.value = file.name.replace(/\.(m3u8?|txt)$/i, '').slice(0, 30);
+  }
+}
 // Load & Render (called on init and after state changes)
 async function loadAndRender(forceReload = false) {
   try {
@@ -146,7 +205,7 @@ async function loadAndRender(forceReload = false) {
 
       const promises = playlists.map(async p => {
         try {
-          const chs = await fetchAndParseM3U(p.url);
+          const chs = await loadPlaylistChannels(p);
           chs.forEach(ch => {
             ch.playlistId = p.id;
             ch.playlistSlug = p.slug;
@@ -493,11 +552,107 @@ function bindEvents() {
   DOM.playlistDialog?.addEventListener('click', (e) => {
     if (e.target === DOM.playlistDialog) DOM.playlistDialog.close();
   });
+  // Source tabs & local file picker
+  DOM.playlistSourceUrlTab?.addEventListener('click', () => setPlaylistSourceMode('url'));
+  DOM.playlistSourceFileTab?.addEventListener('click', () => setPlaylistSourceMode('local'));
+  DOM.playlistFileDropzone?.addEventListener('click', () => DOM.playlistFileInput?.click());
+  DOM.playlistFileInput?.addEventListener('change', e => {
+    const file = e.target.files?.[0];
+    if (file) handleSelectedLocalFile(file);
+  });
+  if (DOM.playlistFileDropzone) {
+    ['dragenter', 'dragover'].forEach(evt => {
+      DOM.playlistFileDropzone.addEventListener(evt, e => {
+        e.preventDefault();
+        DOM.playlistFileDropzone.classList.add('drag-over');
+      });
+    });
+    ['dragleave', 'drop'].forEach(evt => {
+      DOM.playlistFileDropzone.addEventListener(evt, e => {
+        e.preventDefault();
+        DOM.playlistFileDropzone.classList.remove('drag-over');
+      });
+    });
+    DOM.playlistFileDropzone.addEventListener('drop', e => {
+      const file = e.dataTransfer?.files?.[0];
+      if (file) handleSelectedLocalFile(file);
+    });
+  }
   // Save playlist
   DOM.playlistSave.addEventListener('click', async () => {
-    const url = DOM.playlistInput.value.trim();
     const name = DOM.playlistName ? DOM.playlistName.value.trim() : '';
     const id = DOM.playlistIdInput.value;
+    const existing = id ? getPlaylists().find(p => p.id === id) : null;
+    const isLocalMode = playlistSourceMode === 'local';
+    const url = DOM.playlistInput.value.trim();
+
+    if (isLocalMode) {
+      const isLocalRenameOnly = Boolean(existing && existing.source === 'local' && !selectedLocalFile && state.customChannels[id]?.length > 0);
+      if (!selectedLocalFile && !isLocalRenameOnly) {
+        showToast('Please select a local .m3u or .m3u8 file', 'error');
+        return;
+      }
+      DOM.playlistSave.disabled = true;
+      DOM.playlistSave.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Loading...';
+      let createdNewId = null;
+      try {
+        let parsedChannels;
+        let rawText = null;
+        if (isLocalRenameOnly) {
+          parsedChannels = state.customChannels[id];
+        } else {
+          rawText = await selectedLocalFile.text();
+          parsedChannels = parseM3U(rawText);
+          if (parsedChannels.length === 0) {
+            showToast('No valid channels found in this M3U file', 'error');
+            return;
+          }
+        }
+
+        const localMeta = {
+          source: 'local',
+          fileName: selectedLocalFile?.name || existing?.fileName || 'playlist.m3u',
+          fileSize: selectedLocalFile?.size ?? existing?.fileSize ?? 0,
+        };
+        let targetId;
+        if (id) {
+          if (rawText !== null) await saveLocalPlaylistContent(id, rawText);
+          updatePlaylist(id, name, localMeta);
+          targetId = id;
+        } else {
+          targetId = addPlaylist(name, localMeta);
+          createdNewId = targetId;
+          await saveLocalPlaylistContent(targetId, rawText);
+          createdNewId = null;
+        }
+
+        const savedPlaylist = getPlaylists().find(p => p.id === targetId);
+        parsedChannels.forEach(ch => {
+          ch.playlistId = targetId;
+          ch.playlistSlug = savedPlaylist?.slug || targetId;
+          ch.playlistName = savedPlaylist?.name || 'Unnamed Playlist';
+        });
+        state.customChannels[targetId] = parsedChannels;
+        state.filterMode = targetId;
+        selectedLocalFile = null;
+        if (DOM.playlistFileInput) DOM.playlistFileInput.value = '';
+        resetFilters();
+        rebuildAggregatedState();
+        saveSession();
+
+        DOM.playlistDialog?.close();
+        refreshPlaylistModal();
+        render();
+        showToast(isLocalRenameOnly ? 'Playlist renamed' : `Local playlist saved (${parsedChannels.length} channels)`, 'success');
+      } catch (e) {
+        if (createdNewId) deletePlaylist(createdNewId);
+        showToast('Failed to load local file: ' + (e.message || 'Unknown error'), 'error');
+      } finally {
+        DOM.playlistSave.disabled = false;
+        DOM.playlistSave.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i> Save Playlist';
+      }
+      return;
+    }
 
     if (!url) {
       showToast('Please enter a playlist URL', 'error');
@@ -508,8 +663,7 @@ function bindEvents() {
       return;
     }
 
-    const existing = id ? getPlaylists().find(p => p.id === id) : null;
-    const isRenameOnly = Boolean(existing && existing.url === url && state.customChannels[id]?.length > 0);
+    const isRenameOnly = Boolean(existing && existing.source !== 'local' && existing.url === url && state.customChannels[id]?.length > 0);
 
     DOM.playlistSave.disabled = true;
     DOM.playlistSave.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Loading...';
@@ -564,6 +718,10 @@ function bindEvents() {
     DOM.playlistIdInput.value = '';
     DOM.playlistName.value = '';
     DOM.playlistInput.value = '';
+    selectedLocalFile = null;
+    if (DOM.playlistFileInput) DOM.playlistFileInput.value = '';
+    updateLocalFileDropzone();
+    setPlaylistSourceMode('url');
   });
   // List View actions (Edit / Delete)
   DOM.playlistListContainer?.addEventListener('click', async (e) => {
@@ -580,7 +738,16 @@ function bindEvents() {
       DOM.playlistFormView.style.display = 'block';
       DOM.playlistIdInput.value = playlist.id;
       DOM.playlistName.value = playlist.name;
-      DOM.playlistInput.value = playlist.url;
+      DOM.playlistInput.value = playlist.url || '';
+      selectedLocalFile = null;
+      if (DOM.playlistFileInput) DOM.playlistFileInput.value = '';
+      if (playlist.source === 'local') {
+        updateLocalFileDropzone(playlist.fileName || 'playlist.m3u', playlist.fileSize || 0);
+        setPlaylistSourceMode('local');
+      } else {
+        updateLocalFileDropzone();
+        setPlaylistSourceMode('url');
+      }
     } else if (btn.classList.contains('delete')) {
       const favCount = countPlaylistFavorites(id);
       if (favCount > 0) {
@@ -642,8 +809,14 @@ function refreshPlaylistModal() {
         item.style.marginBottom = '10px';
 
         const safeName = escHtml(p.name || 'Unnamed Playlist');
-        const safeUrl = escHtml(p.url || '');
         const safeId = escHtml(p.id || '');
+        const isLocal = p.source === 'local';
+        const sizeLabel = p.fileSize > 0 ? ` (${formatFileSize(p.fileSize)})` : '';
+        const subtitleText = isLocal ? `${p.fileName || 'Local M3U'}${sizeLabel}` : (p.url || '');
+        const safeSubtitle = escHtml(subtitleText);
+        const subtitleHtml = isLocal
+          ? `<i class="fa-solid fa-file-lines fa-xs" aria-hidden="true" style="margin-right:4px;"></i>${safeSubtitle}`
+          : safeSubtitle;
         const favCount = countPlaylistFavorites(p.id);
         const favBadge = favCount > 0
           ? `<span class="playlist-fav-badge" title="${favCount} favorite ${favCount === 1 ? 'channel' : 'channels'}"><i class="fa-solid fa-heart" aria-hidden="true"></i> ${favCount}</span>`
@@ -655,7 +828,7 @@ function refreshPlaylistModal() {
               <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${safeName}</span>
               ${favBadge}
             </div>
-            <div class="chip-url" style="color:var(--text-muted); font-weight:normal;" title="${safeUrl}">${safeUrl}</div>
+            <div class="chip-url" style="color:var(--text-muted); font-weight:normal;" title="${safeSubtitle}">${subtitleHtml}</div>
           </div>
           <button class="chip-remove playlist-action-btn edit" data-id="${safeId}" title="Edit" aria-label="Edit playlist">
             <i class="fa-solid fa-pen" aria-hidden="true"></i>

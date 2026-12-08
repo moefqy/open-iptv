@@ -149,6 +149,17 @@
         <!-- Form View -->
         <div id="playlist-form-view" class="playlist-form-hidden">
           <input type="hidden" id="playlist-id-input" value="" />
+          <!-- Source Mode Tabs -->
+          <div class="playlist-source-tabs" role="tablist" aria-label="Playlist source">
+            <button id="playlist-source-url-tab" class="playlist-source-tab active" type="button" role="tab" aria-selected="true" data-source="url">
+              <i class="fa-solid fa-link" aria-hidden="true"></i>
+              <span>Playlist URL</span>
+            </button>
+            <button id="playlist-source-file-tab" class="playlist-source-tab" type="button" role="tab" aria-selected="false" data-source="local">
+              <i class="fa-solid fa-file-arrow-up" aria-hidden="true"></i>
+              <span>Local File</span>
+            </button>
+          </div>
           <!-- Name Input -->
           <div class="form-group">
             <label for="playlist-name-input" class="form-label">Playlist Name</label>
@@ -156,13 +167,28 @@
               autocomplete="off" maxlength="30" />
           </div>
           <!-- URL Input -->
-          <div class="form-group">
+          <div id="playlist-url-group" class="form-group">
             <label for="playlist-url-input" class="form-label">M3U Playlist URL</label>
             <input type="url" id="playlist-url-input" class="form-input"
               placeholder="https://example.com/playlist.m3u" autocomplete="off" />
             <p class="form-hint">
               <i class="fa-solid fa-circle-info fa-xs" aria-hidden="true"></i>
               Paste any <code>.m3u</code> or <code>.m3u8</code> playlist URL to get started
+            </p>
+          </div>
+          <!-- Local File Input -->
+          <div id="playlist-file-group" class="form-group" hidden>
+            <label for="playlist-file-input" class="form-label">Local M3U File</label>
+            <input type="file" id="playlist-file-input" class="playlist-file-input-hidden"
+              accept=".m3u,.m3u8,audio/x-mpegurl,application/vnd.apple.mpegurl,text/plain" />
+            <button id="playlist-file-dropzone" class="playlist-file-dropzone" type="button">
+              <span class="playlist-file-icon"><i class="fa-solid fa-file-arrow-up" aria-hidden="true"></i></span>
+              <span id="playlist-file-label" class="playlist-file-label">Choose .m3u / .m3u8 file</span>
+              <span id="playlist-file-meta" class="playlist-file-meta">or drag and drop here</span>
+            </button>
+            <p class="form-hint">
+              <i class="fa-solid fa-circle-info fa-xs" aria-hidden="true"></i>
+              Stored locally in your browser — never uploaded to any server
             </p>
           </div>
 

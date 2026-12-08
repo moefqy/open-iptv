@@ -1,6 +1,61 @@
-// playlist.js — Custom M3U playlist URL management
+// playlist.js — Custom M3U playlist URL and local file management
 
 const PLAYLIST_KEY = 'open-iptv-playlist-url';
+const LOCAL_DB_NAME = 'open-iptv-local-playlists';
+const LOCAL_STORE_NAME = 'files';
+
+// Open IndexedDB store for uploaded local M3U file contents
+function openLocalPlaylistDB() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('Local file storage is not supported in this browser'));
+      return;
+    }
+    const req = indexedDB.open(LOCAL_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(LOCAL_STORE_NAME)) {
+        req.result.createObjectStore(LOCAL_STORE_NAME);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Failed to open local storage'));
+  });
+}
+
+// Save raw local M3U text into IndexedDB keyed by playlist ID
+async function saveLocalPlaylistContent(id, text) {
+  const db = await openLocalPlaylistDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LOCAL_STORE_NAME, 'readwrite');
+    tx.objectStore(LOCAL_STORE_NAME).put(text, id);
+    tx.oncomplete = () => { db.close(); resolve(); };
+    tx.onerror = () => { db.close(); reject(tx.error || new Error('Failed to save local playlist')); };
+  });
+}
+
+// Read raw local M3U text from IndexedDB for a playlist ID
+async function getLocalPlaylistContent(id) {
+  const db = await openLocalPlaylistDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LOCAL_STORE_NAME, 'readonly');
+    const req = tx.objectStore(LOCAL_STORE_NAME).get(id);
+    req.onsuccess = () => { db.close(); resolve(typeof req.result === 'string' ? req.result : null); };
+    req.onerror = () => { db.close(); reject(req.error || new Error('Failed to read local playlist')); };
+  });
+}
+
+// Delete stored local M3U text from IndexedDB for a playlist ID
+async function deleteLocalPlaylistContent(id) {
+  try {
+    const db = await openLocalPlaylistDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(LOCAL_STORE_NAME, 'readwrite');
+      tx.objectStore(LOCAL_STORE_NAME).delete(id);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+    });
+  } catch { /* ignore cleanup errors */ }
+}
 
 // Build a clean URL slug from a playlist name, falling back to its ID
 function slugifyPlaylistName(name, fallbackId) {
@@ -79,8 +134,8 @@ function savePlaylists(playlists) {
   localStorage.setItem(PLAYLIST_KEY, JSON.stringify(playlists));
 }
 
-// Add a new custom playlist with a unique ID and slug
-function addPlaylist(name, url) {
+// Add a new custom playlist (URL or local file) with a unique ID and slug
+function addPlaylist(name, sourceOrUrl) {
   const playlists = getPlaylists();
   let id = `playlist-${Date.now().toString(36)}`;
   while (playlists.some(p => p.id === id)) {
@@ -88,13 +143,18 @@ function addPlaylist(name, url) {
   }
   const cleanName = name.trim() || 'Unnamed Playlist';
   const slug = generateUniquePlaylistSlug(cleanName, playlists, id, id);
-  playlists.push({ id, name: cleanName, slug, slugHistory: [], url: url.trim() });
+  const meta = typeof sourceOrUrl === 'string'
+    ? { source: 'url', url: sourceOrUrl.trim() }
+    : sourceOrUrl.source === 'local'
+      ? { source: 'local', url: '', fileName: sourceOrUrl.fileName || 'playlist.m3u', fileSize: sourceOrUrl.fileSize || 0 }
+      : { source: 'url', url: (sourceOrUrl.url || '').trim() };
+  playlists.push({ id, name: cleanName, slug, slugHistory: [], ...meta });
   savePlaylists(playlists);
   return id;
 }
 
 // Update an existing playlist and record old slugs in slugHistory on rename
-function updatePlaylist(id, name, url) {
+function updatePlaylist(id, name, sourceOrUrl) {
   const playlists = getPlaylists();
   const index = playlists.findIndex(p => p.id === id);
   if (index !== -1) {
@@ -113,15 +173,39 @@ function updatePlaylist(id, name, url) {
       slug = nextSlug;
     }
 
-    playlists[index] = { ...existing, name: cleanName, slug, slugHistory, url: url.trim() };
+    const meta = typeof sourceOrUrl === 'string'
+      ? { source: 'url', url: sourceOrUrl.trim(), fileName: '', fileSize: 0 }
+      : sourceOrUrl.source === 'local'
+        ? { source: 'local', url: '', fileName: sourceOrUrl.fileName || existing.fileName || 'playlist.m3u', fileSize: sourceOrUrl.fileSize ?? existing.fileSize ?? 0 }
+        : { source: 'url', url: (sourceOrUrl.url || '').trim(), fileName: '', fileSize: 0 };
+
+    if (existing.source === 'local' && meta.source !== 'local') {
+      deleteLocalPlaylistContent(id);
+    }
+
+    playlists[index] = { ...existing, name: cleanName, slug, slugHistory, ...meta };
     savePlaylists(playlists);
   }
 }
 
+// Remove a saved playlist and clean up any local file content
 function deletePlaylist(id) {
   let playlists = getPlaylists();
   playlists = playlists.filter(p => p.id !== id);
   savePlaylists(playlists);
+  deleteLocalPlaylistContent(id);
+}
+
+// Load and parse channels for either a remote URL or local file playlist
+async function loadPlaylistChannels(playlist) {
+  if (!playlist) return [];
+  if (playlist.source === 'local') {
+    const text = await getLocalPlaylistContent(playlist.id);
+    if (!text) throw new Error('Local playlist file is missing from browser storage');
+    return parseM3U(text);
+  }
+  if (!playlist.url) return [];
+  return fetchAndParseM3U(playlist.url);
 }
 
 // Fetch and parse a remote M3U playlist with timeout
@@ -191,7 +275,7 @@ function hasQualityTag(tags) {
 
 // Parse raw M3U text into channel objects.
 function parseM3U(text) {
-  const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+  const lines = text.replace(/^\uFEFF/, '').split('\n').map(l => l.trim()).filter(Boolean);
   const channels = [];
   const usedSlugs = new Set();
   let current = null;
@@ -317,4 +401,4 @@ function parseExtInf(line) {
   return channel;
 }
 
-export { getPlaylists, addPlaylist, updatePlaylist, deletePlaylist, fetchAndParseM3U };
+export { getPlaylists, addPlaylist, updatePlaylist, deletePlaylist, fetchAndParseM3U, parseM3U, loadPlaylistChannels, saveLocalPlaylistContent, deleteLocalPlaylistContent };
