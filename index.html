@@ -181,13 +181,20 @@
   <dialog id="secondary-filter-dialog" aria-labelledby="secondary-filter-title">
     <div class="modal-box modal-box--large">
       <div class="modal-header">
-        <h2 id="secondary-filter-title" class="modal-title" style="display: flex; align-items: center; gap: 8px;">
+        <h2 id="secondary-filter-title" class="modal-title" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
           <i class="fa-solid fa-filter" aria-hidden="true"></i>
           <span>Filter by:</span>
           <div class="filter-dropdown-wrap">
             <select id="secondary-filter-type-select" class="filter-dropdown-select"></select>
             <i class="fa-solid fa-chevron-down dropdown-icon" aria-hidden="true"></i>
           </div>
+          <span id="secondary-filter-playlist-wrap" class="secondary-filter-playlist-wrap filter-hidden">
+            <span>in</span>
+            <div class="filter-dropdown-wrap">
+              <select id="secondary-filter-playlist-select" class="filter-dropdown-select secondary-filter-playlist-select" aria-label="Filter by playlist"></select>
+              <i class="fa-solid fa-chevron-down dropdown-icon" aria-hidden="true"></i>
+            </div>
+          </span>
         </h2>
         <button id="secondary-filter-close" class="modal-close" type="button" aria-label="Close" autofocus>
           <i class="fa-solid fa-xmark" aria-hidden="true"></i>

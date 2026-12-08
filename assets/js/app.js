@@ -21,6 +21,7 @@ const state = {
   qualities: [],
   userCountry: null,
   secondaryFilterType: null,
+  secondaryPlaylist: 'all',
   secondaryFilters: {
     country: [],
     category: [],
@@ -122,6 +123,7 @@ function resetFilters() {
   state.country = 'all';
   state.category = 'all';
   state.quality = 'all';
+  state.secondaryPlaylist = 'all';
   state.secondaryFilters = { country: [], category: [], quality: [] };
   state.page = 1;
 }
@@ -165,6 +167,15 @@ async function loadAndRender(forceReload = false) {
     showErrorState(DOM.grid, err.message || 'Unknown error. Check your network connection.');
   }
 }
+// Build per-playlist category and quality scopes for secondary filter modal
+function buildPlaylistScopes(getChannelsForPlaylist) {
+  return getPlaylists()
+    .map(p => {
+      const chs = getChannelsForPlaylist(p.id);
+      return { id: p.id, name: p.name || 'Unnamed Playlist', categories: getCategories(chs), qualities: getQualities(chs), count: chs.length };
+    })
+    .filter(s => s.count > 0);
+}
 // Render current state
 function render() {
   let catFilter = state.category;
@@ -185,6 +196,7 @@ function render() {
   let displayCountries = state.countries;
   let displayCategories = state.categories;
   let displayQualities = state.qualities;
+  let playlistScopes = [];
   const favSet = getFavorites();
   const isFavoritesMode = state.filterMode === 'favorites';
   let hasAnyFavorites = false;
@@ -196,6 +208,7 @@ function render() {
     displayCategories = getCategories(rawFavorites);
     displayCountries = getCountries(state.userCountry, rawFavorites);
     displayQualities = getQualities(rawFavorites);
+    playlistScopes = buildPlaylistScopes(id => rawFavorites.filter(ch => ch.playlistId === id));
     state.customPlaylistName = null;
   } else if (state.filterMode.startsWith('playlist-')) {
     const rawCustom = state.customChannels[state.filterMode] || [];
@@ -217,7 +230,11 @@ function render() {
     state.customPlaylistName = p ? p.name : 'Unnamed Playlist';
   } else {
     filtered = filterChannels({ channelsList: state.allChannels, category: catFilter, country: cntFilter, quality: qualFilter, search: state.search });
+    playlistScopes = buildPlaylistScopes(id => state.customChannels[id] || []);
     state.customPlaylistName = null;
+  }
+  if (state.secondaryPlaylist !== 'all' && !playlistScopes.some(s => s.id === state.secondaryPlaylist)) {
+    state.secondaryPlaylist = 'all';
   }
   const { items, totalPages, currentPage, total } = paginate(filtered, state.page, state.perPage);
   // Render filters
@@ -251,6 +268,11 @@ function render() {
       } else if (type === 'change_secondary_type') {
         state.secondaryFilterType = val;
         // Do not reset secondary filters when switching types
+      } else if (type === 'change_secondary_playlist') {
+        state.secondaryPlaylist = val;
+        saveSession();
+        render();
+        return;
       }
       state.page = 1;
       saveSession();
@@ -258,7 +280,8 @@ function render() {
       if (type !== 'toggle_secondary' && type !== 'change_secondary_type') {
         DOM.grid.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
-    }
+    },
+    playlistScopes
   );
   // Render channel cards
   const hasPlaylists = getPlaylists().length > 0;
@@ -296,12 +319,14 @@ function render() {
       DOM.statsText.parentElement.style.display = 'flex';
       DOM.pagination.style.display = '';
       if (filtersBarWrap) filtersBarWrap.style.display = '';
+      const playlistNames = Object.fromEntries(getPlaylists().map(p => [p.id, p.name || 'Unnamed Playlist']));
       updateStatsBar(DOM.statsText, {
         total,
         page: currentPage,
         perPage: state.perPage,
         country: state.country,
         secondaryFilters: state.secondaryFilters,
+        playlistNames,
         search: state.search,
         onClearSearch: () => {
           if (DOM.searchInput) DOM.searchInput.value = '';
@@ -566,6 +591,10 @@ function bindEvents() {
       deletePlaylist(id);
       removePlaylistFavorites(id);
       delete state.customChannels[id];
+      const prefix = `${id}::`;
+      state.secondaryFilters.category = state.secondaryFilters.category.filter(t => !t.startsWith(prefix));
+      state.secondaryFilters.quality = state.secondaryFilters.quality.filter(t => !t.startsWith(prefix));
+      if (state.secondaryPlaylist === id) state.secondaryPlaylist = 'all';
       if (state.filterMode === id) {
         state.filterMode = 'all';
         resetFilters();
@@ -648,6 +677,7 @@ function saveSession() {
     category: state.category,
     quality: state.quality,
     secondaryFilterType: state.secondaryFilterType,
+    secondaryPlaylist: state.secondaryPlaylist,
     secondaryFilters: state.secondaryFilters,
     search: state.search,
     page: state.page,
@@ -669,13 +699,16 @@ function restoreSession() {
       state.category = s.category || 'all';
       state.quality = s.quality || 'all';
       if (s.secondaryFilters && typeof s.secondaryFilters === 'object') {
+        const validPlaylistIds = new Set(playlists.map(p => p.id));
+        const pruneScoped = arr => Array.isArray(arr) ? arr.filter(t => !t.includes('::') || validPlaylistIds.has(t.split('::')[0])) : [];
         state.secondaryFilters = {
           country: Array.isArray(s.secondaryFilters.country) ? s.secondaryFilters.country : [],
-          category: Array.isArray(s.secondaryFilters.category) ? s.secondaryFilters.category : [],
-          quality: Array.isArray(s.secondaryFilters.quality) ? s.secondaryFilters.quality : [],
+          category: pruneScoped(s.secondaryFilters.category),
+          quality: pruneScoped(s.secondaryFilters.quality),
         };
       }
       state.secondaryFilterType = ['country', 'category', 'quality'].includes(s.secondaryFilterType) ? s.secondaryFilterType : null;
+      state.secondaryPlaylist = playlists.some(p => p.id === s.secondaryPlaylist) ? s.secondaryPlaylist : 'all';
       state.page = Number.isInteger(s.page) && s.page > 0 ? s.page : 1;
     } else {
       state.filterMode = 'all';

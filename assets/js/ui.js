@@ -1,5 +1,5 @@
 // ui.js — DOM rendering helpers
-import { formatCategory } from './channels.js';
+import { formatCategory, parseScopedToken } from './channels.js';
 import { makeFavoriteKey } from './favorites.js';
 // Return flag icon markup for a valid ISO 2-letter country code
 function getCountryFlag(countryCode) {
@@ -114,7 +114,7 @@ function createChannelCard(ch, customPlaylistName, options = {}) {
 }
 // Category Tabs
 // Render custom filter tabs and sublist chips.
-function renderFilterUI(modeContainer, sublistContainer, countries, categories, qualities, state, onFilterSelect) {
+function renderFilterUI(modeContainer, sublistContainer, countries, categories, qualities, state, onFilterSelect, playlistScopes = []) {
   if (!modeContainer || !sublistContainer) return;
   // 1. Update active state on mode buttons
   const modeBtns = modeContainer.querySelectorAll('.filter-mode-btn');
@@ -195,26 +195,56 @@ function renderFilterUI(modeContainer, sublistContainer, countries, categories, 
     secGrid.classList.remove('grid-mode', 'flex-mode');
     secGrid.classList.add('flex-mode');
 
-    if (secMode === 'category') {
-      for (const c of categories) {
-        const btn = document.createElement('button');
-        const isSelected = state.secondaryFilters.category.includes(c.id);
-        btn.className = `filter-chip ${isSelected ? 'active' : ''}`;
-        btn.type = 'button';
-        btn.innerHTML = `${escHtml(c.label)} <span class="chip-count">${c.count}</span>`;
-        btn.onclick = () => onFilterSelect('toggle_secondary', c.id);
-        df.appendChild(btn);
+    const secPlaylistWrap = document.getElementById('secondary-filter-playlist-wrap');
+    const secPlaylistSelect = document.getElementById('secondary-filter-playlist-select');
+    const activeTokens = state.secondaryFilters[secMode] || [];
+    let activeScopeId = 'all';
+
+    if (secPlaylistWrap && secPlaylistSelect) {
+      if (playlistScopes.length >= 2) {
+        activeScopeId = state.secondaryPlaylist || 'all';
+        secPlaylistWrap.classList.remove('filter-hidden');
+        secPlaylistSelect.innerHTML = '';
+
+        const globalSelected = activeTokens.filter(t => !t.includes('::')).length;
+        const allOpt = document.createElement('option');
+        allOpt.value = 'all';
+        allOpt.textContent = globalSelected > 0 ? `All (${globalSelected})` : 'All';
+        if (activeScopeId === 'all') allOpt.selected = true;
+        secPlaylistSelect.appendChild(allOpt);
+
+        for (const scope of playlistScopes) {
+          const prefix = `${scope.id}::`;
+          const selectedInScope = activeTokens.filter(t => t.startsWith(prefix)).length;
+          const o = document.createElement('option');
+          o.value = scope.id;
+          o.textContent = selectedInScope > 0 ? `${scope.name} (${selectedInScope})` : scope.name;
+          if (activeScopeId === scope.id) o.selected = true;
+          secPlaylistSelect.appendChild(o);
+        }
+
+        secPlaylistSelect.onchange = e => onFilterSelect('change_secondary_playlist', e.target.value);
+      } else {
+        secPlaylistWrap.classList.add('filter-hidden');
+        secPlaylistSelect.innerHTML = '';
       }
-    } else if (secMode === 'quality') {
-      for (const q of qualities) {
-        const btn = document.createElement('button');
-        const isSelected = state.secondaryFilters.quality.includes(q.id);
-        btn.className = `filter-chip ${isSelected ? 'active' : ''}`;
-        btn.type = 'button';
-        btn.innerHTML = `${escHtml(q.id.toUpperCase())} <span class="chip-count">${q.count}</span>`;
-        btn.onclick = () => onFilterSelect('toggle_secondary', q.id);
-        df.appendChild(btn);
-      }
+    }
+
+    const matchedScope = activeScopeId !== 'all' ? playlistScopes.find(s => s.id === activeScopeId) : null;
+    const visibleItems = secMode === 'category'
+      ? (matchedScope ? matchedScope.categories : categories)
+      : (matchedScope ? matchedScope.qualities : qualities);
+
+    for (const item of visibleItems) {
+      const token = activeScopeId !== 'all' ? `${activeScopeId}::${item.id}` : item.id;
+      const btn = document.createElement('button');
+      const isSelected = activeTokens.includes(token);
+      const label = secMode === 'category' ? item.label : item.id.toUpperCase();
+      btn.className = `filter-chip ${isSelected ? 'active' : ''}`;
+      btn.type = 'button';
+      btn.innerHTML = `${escHtml(label)} <span class="chip-count">${item.count}</span>`;
+      btn.onclick = () => onFilterSelect('toggle_secondary', token);
+      df.appendChild(btn);
     }
     secGrid.appendChild(df);
   }
@@ -307,7 +337,7 @@ function getPageRange(current, total) {
   return pages;
 }
 // Stats Bar
-function updateStatsBar(statsEl, { total, page, perPage, country, secondaryFilters, search, onClearSearch, onClearCountry, onClearSecondary }) {
+function updateStatsBar(statsEl, { total, page, perPage, country, secondaryFilters, playlistNames = {}, search, onClearSearch, onClearCountry, onClearSecondary }) {
   statsEl.innerHTML = '';
   const unit = total === 1 ? 'channel' : 'channels';
   const span = document.createElement('span');
@@ -347,14 +377,19 @@ function updateStatsBar(statsEl, { total, page, perPage, country, secondaryFilte
   if (hasSec) {
     const t = document.createElement('span'); t.textContent = ' with '; statsEl.appendChild(t);
     
+    const formatScoped = (token, fmt) => {
+      const { playlistId, value } = parseScopedToken(token);
+      const pName = playlistId && playlistNames[playlistId] ? playlistNames[playlistId] : '';
+      return pName ? `${fmt(value)} · ${pName}` : fmt(value);
+    };
     secondaryFilters.country.forEach(sf => {
       statsEl.appendChild(createChip(sf.toUpperCase(), () => onClearSecondary(sf)));
     });
     secondaryFilters.category.forEach(sf => {
-      statsEl.appendChild(createChip(formatCategory(sf), () => onClearSecondary(sf)));
+      statsEl.appendChild(createChip(formatScoped(sf, formatCategory), () => onClearSecondary(sf)));
     });
     secondaryFilters.quality.forEach(sf => {
-      statsEl.appendChild(createChip(sf.toUpperCase(), () => onClearSecondary(sf)));
+      statsEl.appendChild(createChip(formatScoped(sf, v => v.toUpperCase()), () => onClearSecondary(sf)));
     });
   }
   // Search filter

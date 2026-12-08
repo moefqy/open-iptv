@@ -75,16 +75,20 @@ function getQualities(channelsList = []) {
     .map(([id, count]) => ({ id, count }))
     .sort((a, b) => (order[b.id] || 0) - (order[a.id] || 0));
 }
+// Split a filter token into optional playlistId and lowercase value
+function parseScopedToken(token) {
+  const idx = token.indexOf('::');
+  if (idx === -1) return { playlistId: null, value: token.toLowerCase() };
+  return { playlistId: token.slice(0, idx), value: token.slice(idx + 2).toLowerCase() };
+}
 // Filter channels by category, country, quality, and/or search string.
 function filterChannels({ channelsList = [], category = 'all', country = 'all', quality = 'all', search = '' }) {
   let result = channelsList;
   if (category !== 'all') {
     const categories = Array.isArray(category) ? category : [category];
     if (categories.length > 0) {
-      const targetCats = categories.map(c => c.toLowerCase());
-      result = result.filter(ch =>
-        ch.categories.some(c => targetCats.includes(c))
-      );
+      const targets = categories.map(parseScopedToken);
+      result = result.filter(ch => targets.some(t => (!t.playlistId || ch.playlistId === t.playlistId) && ch.categories.includes(t.value)));
     }
   }
   if (country !== 'all') {
@@ -99,6 +103,7 @@ function filterChannels({ channelsList = [], category = 'all', country = 'all', 
   if (quality !== 'all') {
     const qualities = Array.isArray(quality) ? quality : [quality];
     if (qualities.length > 0) {
+      const targets = qualities.map(parseScopedToken);
       result = result.filter(ch => {
         let channelBuckets = [];
         if (ch.tags) {
@@ -106,7 +111,7 @@ function filterChannels({ channelsList = [], category = 'all', country = 'all', 
         }
         if (channelBuckets.length === 0) channelBuckets = ['Unknown'];
 
-        return qualities.some(q => channelBuckets.some(b => b.toLowerCase() === q.toLowerCase()));
+        return targets.some(t => (!t.playlistId || ch.playlistId === t.playlistId) && channelBuckets.some(b => b.toLowerCase() === t.value));
       });
     }
   }
@@ -139,4 +144,4 @@ function formatCategory(cat) {
     .map(w => w.charAt(0).toUpperCase() + w.slice(1))
     .join(' ');
 }
-export { getCategories, getCountries, getQualities, filterChannels, paginate, formatCategory };
+export { getCategories, getCountries, getQualities, filterChannels, paginate, formatCategory, parseScopedToken };
