@@ -24,10 +24,10 @@ function createChannelCard(ch, customPlaylistName) {
   const card = document.createElement('a');
   card.className = 'channel-card';
   if (ch.isCustom) {
-    const pName = encodeURIComponent((ch.playlistName || customPlaylistName || 'Unnamed Playlist').trim());
-    card.href = `./watch/${pName}/${ch.slug}`;
+    const playlistSeg = encodeURIComponent(ch.playlistSlug || ch.playlistId || (ch.playlistName || customPlaylistName || 'Unnamed Playlist').trim());
+    card.href = `./watch/${playlistSeg}/${encodeURIComponent(ch.slug)}`;
   } else {
-    card.href = `./watch/${ch.slug}`;
+    card.href = `./watch/${encodeURIComponent(ch.slug)}`;
   }
   card.setAttribute('data-channel-id', ch.id);
   card.setAttribute('aria-label', `Watch ${ch.name}`);

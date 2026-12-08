@@ -2,21 +2,73 @@
 
 const PLAYLIST_KEY = 'open-iptv-playlist-url';
 
+// Build a clean URL slug from a playlist name, falling back to its ID
+function slugifyPlaylistName(name, fallbackId) {
+  const slug = (name || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug || fallbackId;
+}
+
+// Generate a unique slug across saved playlists
+function generateUniquePlaylistSlug(name, playlists, excludeId = null, fallbackId = 'playlist') {
+  const base = slugifyPlaylistName(name, fallbackId);
+  const used = new Set(playlists.filter(p => p.id !== excludeId).map(p => p.slug).filter(Boolean));
+  let slug = base;
+  if (used.has(slug)) {
+    let n = 2;
+    while (used.has(`${base}-${n}`)) n++;
+    slug = `${base}-${n}`;
+  }
+  return slug;
+}
+
+// Auto-migrate saved playlists so each has a unique slug and slugHistory
+function ensurePlaylistSlugs(playlists) {
+  let mutated = false;
+  const used = new Set(playlists.map(p => p.slug).filter(Boolean));
+  const normalized = playlists.map(p => {
+    const item = { ...p };
+    if (!item.slug) {
+      const base = slugifyPlaylistName(item.name || 'Unnamed Playlist', item.id);
+      let slug = base;
+      if (used.has(slug)) {
+        let n = 2;
+        while (used.has(`${base}-${n}`)) n++;
+        slug = `${base}-${n}`;
+      }
+      used.add(slug);
+      item.slug = slug;
+      mutated = true;
+    }
+    if (!Array.isArray(item.slugHistory)) {
+      item.slugHistory = [];
+      mutated = true;
+    }
+    return item;
+  });
+  if (mutated) savePlaylists(normalized);
+  return normalized;
+}
+
 // Get saved playlists array from localStorage
 function getPlaylists() {
   const raw = localStorage.getItem(PLAYLIST_KEY);
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed)) return ensurePlaylistSlugs(parsed);
     // Legacy support for single object
     if (parsed && parsed.url) {
-      return [{ id: 'legacy-id', name: parsed.name || 'Unnamed Playlist', url: parsed.url }];
+      return ensurePlaylistSlugs([{ id: 'legacy-id', name: parsed.name || 'Unnamed Playlist', url: parsed.url }]);
     }
   } catch {
     // Legacy support for plain url string
     if (raw.startsWith('http')) {
-      return [{ id: 'legacy-id', name: 'Unnamed Playlist', url: raw }];
+      return ensurePlaylistSlugs([{ id: 'legacy-id', name: 'Unnamed Playlist', url: raw }]);
     }
   }
   return [];
@@ -27,19 +79,41 @@ function savePlaylists(playlists) {
   localStorage.setItem(PLAYLIST_KEY, JSON.stringify(playlists));
 }
 
+// Add a new custom playlist with a unique ID and slug
 function addPlaylist(name, url) {
   const playlists = getPlaylists();
-  const id = `playlist-${Date.now()}`;
-  playlists.push({ id, name: name.trim() || 'Unnamed Playlist', url: url.trim() });
+  let id = `playlist-${Date.now().toString(36)}`;
+  while (playlists.some(p => p.id === id)) {
+    id = `playlist-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 4)}`;
+  }
+  const cleanName = name.trim() || 'Unnamed Playlist';
+  const slug = generateUniquePlaylistSlug(cleanName, playlists, id, id);
+  playlists.push({ id, name: cleanName, slug, slugHistory: [], url: url.trim() });
   savePlaylists(playlists);
   return id;
 }
 
+// Update an existing playlist and record old slugs in slugHistory on rename
 function updatePlaylist(id, name, url) {
   const playlists = getPlaylists();
   const index = playlists.findIndex(p => p.id === id);
   if (index !== -1) {
-    playlists[index] = { ...playlists[index], name: name.trim() || 'Unnamed Playlist', url: url.trim() };
+    const existing = playlists[index];
+    const cleanName = name.trim() || 'Unnamed Playlist';
+    let slug = existing.slug;
+    let slugHistory = Array.isArray(existing.slugHistory) ? [...existing.slugHistory] : [];
+
+    if (!slug || cleanName !== existing.name) {
+      const nextSlug = generateUniquePlaylistSlug(cleanName, playlists, id, id);
+      if (slug && nextSlug !== slug) {
+        slugHistory = [slug, ...slugHistory.filter(s => s !== slug && s !== nextSlug)].slice(0, 20);
+      } else {
+        slugHistory = slugHistory.filter(s => s !== nextSlug);
+      }
+      slug = nextSlug;
+    }
+
+    playlists[index] = { ...existing, name: cleanName, slug, slugHistory, url: url.trim() };
     savePlaylists(playlists);
   }
 }
@@ -57,10 +131,45 @@ async function fetchAndParseM3U(url) {
   return parseM3U(text);
 }
 
+// Deterministic 32-bit FNV-1a hash (6 hex chars) for non-Latin slug fallback
+function shortHash(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0').slice(0, 6);
+}
+
+// Build a clean, URL-safe base slug prefixed with country code
+function buildBaseSlug(name, country, url) {
+  const countryPart = (country || '')
+    .split(/[;,|]/)[0]
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '') || 'xx';
+  const namePart = (name || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || `ch-${shortHash(`${name}|${url}`)}`;
+  return `${countryPart}-${namePart}`;
+}
+
+const QUALITY_KEYWORDS = ['2160P', '4K', '8K', 'UHD', '1080P', '1080I', 'FHD', '720P', '720I', 'HD', '576P', '480P', 'SD', '360P', '240P', '144P', 'LQ'];
+const QUALITY_TAG_REGEX = /^(\d{3,4}[pi]|4k|8k|uhd|fhd|hd|sd|lq)$/i;
+
+// Check whether a tag list already contains a quality tag
+function hasQualityTag(tags) {
+  return tags.some(t => QUALITY_TAG_REGEX.test(t.trim()));
+}
+
 // Parse raw M3U text into channel objects.
 function parseM3U(text) {
   const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
   const channels = [];
+  const usedSlugs = new Set();
   let current = null;
 
   for (const line of lines) {
@@ -70,21 +179,29 @@ function parseM3U(text) {
       if (current) {
         current.url = line;
 
-        const urlUpper = line.toUpperCase();
-        const qualityKeywords = ['4K', 'UHD', '2160P', '1080P', 'FHD', '1080I', '720P', 'HD', '720I', '480P', 'SD', '576P', '360P', '240P', 'LQ'];
-        for (const kw of qualityKeywords) {
-          const regex = new RegExp(`[^A-Z0-9]${kw}([^A-Z0-9]|$)`);
-          if (regex.test(urlUpper) && !current.tags.some(t => t.toUpperCase() === kw)) {
-            current.tags.push(kw);
+        if (!hasQualityTag(current.tags)) {
+          const urlUpper = line.toUpperCase();
+          for (const kw of QUALITY_KEYWORDS) {
+            const regex = new RegExp(`[^A-Z0-9]${kw}([^A-Z0-9]|$)`);
+            if (regex.test(urlUpper)) {
+              current.tags.push(kw);
+              break;
+            }
           }
         }
 
         current.id = `custom-${btoa(encodeURIComponent(line)).slice(0, 16)}`;
-        current.slug = (current.name || 'unknown')
-          .replace(/[^a-z0-9\s]/gi, '')
-          .trim()
-          .replace(/\s+/g, '_')
-          .toLowerCase();
+
+        const baseSlug = buildBaseSlug(current.name, current.country, line);
+        let slug = baseSlug;
+        if (usedSlugs.has(slug)) {
+          let n = 2;
+          while (usedSlugs.has(`${baseSlug}-${n}`)) n++;
+          slug = `${baseSlug}-${n}`;
+        }
+        usedSlugs.add(slug);
+        current.slug = slug;
+
         current.isCustom = true;
         channels.push(current);
         current = null;
@@ -99,6 +216,7 @@ function parseM3U(text) {
 function parseExtInf(line) {
   const channel = {
     id: '',
+    tvgId: '',
     name: 'Unknown Channel',
     logo: '',
     categories: [],
@@ -136,6 +254,8 @@ function parseExtInf(line) {
     }
   }
 
+  channel.tvgId = tvgId.trim();
+
   // 2. Resolve Channel Name
   const commaIdx = line.lastIndexOf(',');
   const fallbackName = commaIdx !== -1 ? line.substring(commaIdx + 1).trim() : 'Unknown Channel';
@@ -157,12 +277,14 @@ function parseExtInf(line) {
     return ' ';
   }).trim();
 
-  // 5. Extract common quality markers from raw name words
-  const nameWords = channel.name.toUpperCase().split(/[\s\-_]+/);
-  const qualityKeywords = ['4K', 'UHD', '2160P', '1080P', 'FHD', '1080I', '720P', 'HD', '720I', '480P', 'SD', '576P', '360P', '240P', 'LQ'];
-  for (const word of nameWords) {
-    if (qualityKeywords.includes(word) && !tags.some(t => t.toUpperCase() === word)) {
-      tags.push(word);
+  // 5. Extract common quality markers from raw name words (only if none found yet)
+  if (!hasQualityTag(tags)) {
+    const nameWords = channel.name.toUpperCase().split(/[\s\-_]+/);
+    for (const kw of QUALITY_KEYWORDS) {
+      if (nameWords.includes(kw)) {
+        tags.push(kw);
+        break;
+      }
     }
   }
 

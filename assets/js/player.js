@@ -26,6 +26,13 @@ const DOM = {
   infoStreamUrl: $('info-stream-url'),
   copyUrlBtn: $('copy-url-btn'),
 };
+let currentChannel = null;
+let isExtensionReady = false;
+// Detect Companion Extension when content.js signals ready
+window.addEventListener('message', event => {
+  if (event.source !== window || !event.data) return;
+  if (event.data.type === 'OPEN_IPTV_EXTENSION_READY') isExtensionReady = true;
+});
 // Init
 async function init() {
   initTheme();
@@ -35,39 +42,58 @@ async function init() {
     window.location.replace('/');
     return;
   }
-  const fullSlug = slugMatch[1];
+  const fullSlug = slugMatch[1].replace(/\/+$/, '');
+  const safeDecode = str => {
+    try { return decodeURIComponent(str); } catch { return str; }
+  };
 
   // Check if it's a custom playlist route
   let isCustomRoute = false;
-  let customPlaylistName = '';
-  let channelSlug = fullSlug;
+  let playlistKey = '';
+  let channelSlug = safeDecode(fullSlug);
   const parts = fullSlug.split('/');
   if (parts.length === 2) {
     isCustomRoute = true;
-    customPlaylistName = decodeURIComponent(parts[0]);
-    channelSlug = parts[1];
+    playlistKey = safeDecode(parts[0]);
+    channelSlug = safeDecode(parts[1]);
   }
   showLoading();
   try {
     let allChannels = [];
+    let resolvedPlaylist = null;
     if (isCustomRoute) {
       const playlists = getPlaylists();
-      const playlist = playlists.find(p => (p.name || 'Unnamed Playlist') === customPlaylistName);
-      if (playlist && playlist.url) {
-        allChannels = await fetchAndParseM3U(playlist.url).catch(() => []);
+      resolvedPlaylist =
+        playlists.find(p => p.slug === playlistKey) ||
+        playlists.find(p => Array.isArray(p.slugHistory) && p.slugHistory.includes(playlistKey)) ||
+        playlists.find(p => p.id === playlistKey) ||
+        playlists.find(p => (p.name || 'Unnamed Playlist') === playlistKey);
+      if (resolvedPlaylist && resolvedPlaylist.url) {
+        allChannels = await fetchAndParseM3U(resolvedPlaylist.url).catch(() => []);
       } else {
-        showPlayerError(`Playlist not found: ${escHtml(customPlaylistName)}.<br><br>You might have renamed or deleted this playlist.`, false);
+        const msg = playlistKey.startsWith('playlist-')
+          ? 'Playlist not found.<br><br>This playlist may have been deleted.'
+          : `Playlist not found: ${escHtml(playlistKey)}.<br><br>This playlist may have been deleted.`;
+        showPlayerError(msg, false);
         return;
       }
     } else {
       allChannels = await loadChannels();
     }
-    // Find the matching channel by slug
-    const channel = allChannels.find(ch => ch.slug === channelSlug);
+    // Find the matching channel by slug (with fallback for legacy slugs)
+    const legacySlug = name => (name || 'unknown').replace(/[^a-z0-9\s]/gi, '').trim().replace(/\s+/g, '_').toLowerCase();
+    const channel =
+      allChannels.find(ch => ch.slug === channelSlug) ||
+      allChannels.find(ch => legacySlug(ch.name) === channelSlug);
     if (!channel) {
       showPlayerError(`Channel not found for slug: ${escHtml(channelSlug)}`, false);
       return;
     }
+    // Self-heal URL to canonical playlist slug and channel slug
+    if (isCustomRoute && resolvedPlaylist?.slug && (resolvedPlaylist.slug !== playlistKey || channel.slug !== channelSlug)) {
+      window.history.replaceState(null, '', `/watch/${encodeURIComponent(resolvedPlaylist.slug)}/${encodeURIComponent(channel.slug)}`);
+    }
+    currentChannel = channel;
     // Update page title
     document.title = `${channel.name} | Open IPTV`;
     // Populate UI
@@ -76,14 +102,14 @@ async function init() {
     // Start playback
     startPlayback(channel);
     // Fetch EPG data
-    fetchEpgData(channel.id);
+    fetchEpgData(channel.tvgId || channel.id);
     // Listeners
     if (DOM.copyUrlBtn) {
       DOM.copyUrlBtn.addEventListener('click', () => {
         if (!DOM.infoStreamUrl.textContent) return;
         navigator.clipboard.writeText(DOM.infoStreamUrl.textContent)
           .then(() => showToast('URL Copied!'))
-          .catch(() => showToast('Failed to copy', true));
+          .catch(() => showToast('Failed to copy', 'error'));
       });
     }
   } catch (err) {
@@ -92,9 +118,7 @@ async function init() {
 
   if (DOM.retryBtn) {
     DOM.retryBtn.addEventListener('click', () => {
-      const video = DOM.video;
-      if (video) video.play().catch(() => { });
-      hideLoading();
+      if (currentChannel) startPlayback(currentChannel);
     });
   }
 }
@@ -261,17 +285,45 @@ function populateInfoPanel(ch) {
 }
 // HLS Playback
 let hlsInstance = null;
+let safariAbortController = null;
+let diagnoseRunId = 0;
+// Check whether stream URL points to an MPEG-DASH (.mpd) manifest
+function isDashUrl(url) {
+  try {
+    return new URL(url).pathname.toLowerCase().endsWith('.mpd');
+  } catch {
+    return /\.mpd(\?|$|#)/i.test(url);
+  }
+}
+// Start playback for the given channel
 function startPlayback(channel) {
   const video = DOM.video;
   const iframe = DOM.iframe;
   if (!video) return;
+  diagnoseRunId++;
   showLoading();
-  // Destroy any existing HLS instance
+  // Destroy any existing HLS instance or Safari listeners
   if (hlsInstance) {
     hlsInstance.destroy();
     hlsInstance = null;
   }
+  if (safariAbortController) {
+    safariAbortController.abort();
+    safariAbortController = null;
+  }
   let url = channel.url;
+
+  // Reject protocols/formats that browser HLS cannot play
+  if (/^(?:rtsps?|rtp):\/\//i.test(url)) {
+    video.style.display = 'none';
+    showPlayerError('RTSP/RTP streams cannot play in web browsers.<br><br>Copy the Stream URL below to open it in VLC or MPV.', false);
+    return;
+  }
+  if (isDashUrl(url)) {
+    video.style.display = 'none';
+    showPlayerError('MPEG-DASH (.mpd) streams are not supported by this HLS player.<br><br>Copy the Stream URL below to open it in VLC.', false);
+    return;
+  }
 
   // Auto-upgrade insecure github.io URLs to https to avoid Mixed Content blocks
   if (url.startsWith('http://') && url.includes('github.io')) {
@@ -336,6 +388,8 @@ function startPlayback(channel) {
       maxBufferLength: 30,
       maxMaxBufferLength: 60,
       maxBufferSize: 50 * 1000 * 1000, // 50 MB hard cap
+      manifestLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 10000, timeoutRetry: null, errorRetry: null } },
+      playlistLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 10000, timeoutRetry: null, errorRetry: null } },
     });
     hls.loadSource(url);
     hls.attachMedia(video);
@@ -343,51 +397,75 @@ function startPlayback(channel) {
       hideLoading();
       video.play().catch(() => { });
     });
-    let networkErrorCount = 0;
+    let mediaRecoveryAttempted = false;
     hls.on(Hls.Events.ERROR, (_, data) => {
-      if (data.fatal) {
-        switch (data.type) {
-          case Hls.ErrorTypes.NETWORK_ERROR:
-            if (data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR) {
-              hls.destroy();
-              showPlayerError('Failed to load stream manifest...', true);
-              diagnoseStream(url);
-            } else {
-              networkErrorCount++;
-              if (networkErrorCount > 3) {
-                hls.destroy();
-                showPlayerError('Connection lost. The stream seems to be offline.', true);
-              } else {
-                showToast(`Network error, retrying... (${networkErrorCount}/3)`);
-                hls.startLoad();
-              }
-            }
-            break;
-          case Hls.ErrorTypes.MEDIA_ERROR:
+      if (!data.fatal) return;
+
+      const failedUrl = data.url || data.frag?.url || data.context?.url || url;
+      const httpStatus = data.response?.code || 0;
+
+      switch (data.type) {
+        case Hls.ErrorTypes.NETWORK_ERROR:
+          hls.destroy();
+          hlsInstance = null;
+          if (
+            data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
+            data.details === Hls.ErrorDetails.LEVEL_LOAD_TIMEOUT ||
+            data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT ||
+            data.details === Hls.ErrorDetails.KEY_LOAD_TIMEOUT
+          ) {
+            showPlayerError('Connection timed out.<br><br>This stream server is not responding and may be offline.', true);
+          } else if (data.details === Hls.ErrorDetails.LEVEL_EMPTY_ERROR) {
+            showPlayerError('This channel is currently off-air.<br><br>The playlist is online, but has no active video segments right now.', true);
+          } else if (data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR) {
+            showPlayerError('Invalid stream manifest.<br><br>The server returned an unsupported or non-HLS playlist.', true);
+          } else if (httpStatus > 0) {
+            showPlayerError(formatHttpError(httpStatus, data.details === Hls.ErrorDetails.KEY_LOAD_ERROR), true);
+          } else {
+            showPlayerError('Failed to load stream...', true);
+            diagnoseStream(failedUrl, data.details === Hls.ErrorDetails.KEY_LOAD_ERROR);
+          }
+          break;
+        case Hls.ErrorTypes.MEDIA_ERROR:
+          if (data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR) {
+            hls.destroy();
+            hlsInstance = null;
+            showPlayerError('Unsupported video/audio codec.<br><br>Your browser cannot decode this stream (commonly HEVC/H.265). Copy the Stream URL below to play in VLC.', false);
+          } else if (!mediaRecoveryAttempted) {
+            mediaRecoveryAttempted = true;
             showToast('Media error, attempting to recover...');
             hls.recoverMediaError();
-            break;
-          default:
+          } else {
             hls.destroy();
-            showPlayerError(
-              'The stream could not be loaded. It may be geo-restricted, offline, or the URL has expired.',
-              true
-            );
-        }
+            hlsInstance = null;
+            showPlayerError('Stream format is not supported by your browser (for example HEVC/H.265 or a corrupted stream).', true);
+          }
+          break;
+        case Hls.ErrorTypes.KEY_SYSTEM_ERROR:
+          hls.destroy();
+          hlsInstance = null;
+          showPlayerError('This stream is DRM-encrypted.<br><br>Protected DRM streams cannot be played here.', false);
+          break;
+        default:
+          hls.destroy();
+          hlsInstance = null;
+          showPlayerError('The stream could not be loaded. It may be geo-restricted, offline, or the URL has expired.', true);
       }
     });
     hlsInstance = hls;
     // Safari native HLS support
   } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    safariAbortController = new AbortController();
+    const { signal } = safariAbortController;
     video.src = url;
     video.addEventListener('loadedmetadata', () => {
       hideLoading();
       video.play().catch(() => { });
-    }, { once: true });
+    }, { once: true, signal });
     video.addEventListener('error', () => {
       showPlayerError('The stream could not be loaded...', true);
       diagnoseStream(url);
-    }, { once: true });
+    }, { once: true, signal });
   } else {
     showPlayerError('Your browser does not support HLS streaming. Try Chrome, Firefox, or Safari.', false);
   }
@@ -415,44 +493,93 @@ function showPlayerError(message, showRetry = true) {
   if (DOM.errorDesc) DOM.errorDesc.innerHTML = message;
   if (DOM.retryBtn) DOM.retryBtn.style.display = showRetry ? '' : 'none';
 }
-async function diagnoseStream(url) {
+// Format user-facing error message for an HTTP status code
+function formatHttpError(status, isKey = false) {
+  if (isKey) return `Stream Encryption Key Unavailable (HTTP ${status}).<br><br>This stream is encrypted or restricted and cannot be decrypted here.`;
+  switch (status) {
+    case 401:
+      return 'Stream Requires Authentication (401).<br><br>This channel needs login credentials or its stream token has expired.';
+    case 403:
+      return 'Stream Access Denied (403 Forbidden).<br><br>This channel may be geo-blocked, require specific Referer/User-Agent headers, or need premium access.';
+    case 404:
+      return 'Stream Not Found (404).<br><br>The channel has moved or is no longer broadcasting at this address.';
+    case 410:
+      return 'Stream Removed (410 Gone).<br><br>This stream link has expired or been permanently removed.';
+    case 429:
+      return 'Too Many Requests (429).<br><br>The stream server is rate-limiting connections. Wait a moment and retry.';
+    case 451:
+      return 'Stream Unavailable for Legal Reasons (451).<br><br>This channel is region-restricted in your location.';
+    default:
+      if (status >= 500 && status < 600) return `Stream Server Error (${status}).<br><br>The broadcaster's server is currently experiencing issues.`;
+      if (status >= 400) return `Stream Error (HTTP ${status}).<br><br>The server rejected the stream request.`;
+      return 'Stream format is unsupported, encrypted (DRM), or returned invalid stream data.';
+  }
+}
+// Probe stream URL headers via GET with timeout
+async function probeGetHeaders(url, options = {}, timeoutMs = 5000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { ...options, method: 'GET', cache: 'no-store', signal: controller.signal });
+    response.body?.cancel().catch(() => { });
+    return response;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+// Diagnose why a stream failed to load
+async function diagnoseStream(url, isKey = false) {
   if (!DOM.errorDesc) return;
+  const runId = ++diagnoseRunId;
+
+  // 0. Check Mixed Content (HTTPS page trying to load HTTP stream)
+  if (window.location.protocol === 'https:' && url.startsWith('http://')) {
+    DOM.errorDesc.innerHTML = 'Stream blocked by Mixed Content.<br><br>Browsers block insecure <code>http://</code> streams on HTTPS websites. Copy the Stream URL below to play in VLC.';
+    return;
+  }
+
   DOM.errorDesc.innerHTML = 'Diagnosing stream...';
 
   try {
-    // 1. Try a standard fetch first. This will fail if there is a strict CORS block.
-    // If it succeeds, we can read the HTTP status code (like 403 Forbidden or 404 Not Found)
-    const response = await fetch(url, { method: 'HEAD', cache: 'no-store' });
-    
-    if (response.status === 403) {
-      DOM.errorDesc.innerHTML = 'Stream Access Denied (403 Forbidden).<br><br>This channel is geo-blocked in your country or requires premium access.';
-      return;
-    }
-    if (response.status === 404) {
-      DOM.errorDesc.innerHTML = 'Stream Not Found (404).<br><br>The channel has moved or is no longer broadcasting at this address.';
-      return;
-    }
-    if (!response.ok) {
-      DOM.errorDesc.innerHTML = `Stream Error (${response.status}).<br><br>The server responded with an error.`;
-      return;
-    }
-    
-    // If we get here, the server says 200 OK, but hls.js still failed.
-    DOM.errorDesc.innerHTML = 'Stream format is unsupported or encrypted (DRM).';
+    // 1. Standard GET probe (more compatible than HEAD on IPTV servers)
+    const response = await probeGetHeaders(url, {}, 5000);
+    if (runId !== diagnoseRunId) return;
 
+    if (!response.ok) {
+      DOM.errorDesc.innerHTML = formatHttpError(response.status, isKey);
+      return;
+    }
+
+    // Server says 200 OK, yet HLS.js still failed.
+    DOM.errorDesc.innerHTML = isKey
+      ? 'Stream decryption failed.<br><br>This stream uses unsupported encryption or DRM.'
+      : 'Stream format is unsupported, encrypted (DRM), or returned invalid playlist data.';
   } catch (err) {
-    // 2. Standard fetch failed. This means either:
-    //    a) The server is completely dead/offline.
-    //    b) The server blocked the request due to CORS.
+    if (runId !== diagnoseRunId) return;
+    if (err?.name === 'AbortError') {
+      DOM.errorDesc.innerHTML = 'Connection timed out.<br><br>This stream server is not responding and may be offline.';
+      return;
+    }
+    // 2. Standard fetch failed: either CORS block, non-CORS error page, or unreachable server.
     try {
-      // Try a no-cors fetch. If the server is alive, it will succeed (but give us an opaque response).
-      await fetch(url, { mode: 'no-cors', cache: 'no-store' });
-      
-      // Server is alive! Therefore the previous failure was definitely a CORS block.
-      DOM.errorDesc.innerHTML = 'Stream blocked by browser security (CORS).<br><br><strong>Fix:</strong> Turn ON the Companion extension to play.';
+      await probeGetHeaders(url, { mode: 'no-cors' }, 5000);
+      if (runId !== diagnoseRunId) return;
+
+      const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+      if (isExtensionReady) {
+        DOM.errorDesc.innerHTML = 'Stream blocked by CORS (or server returned an error without CORS headers).<br><br>Make sure CORS Bypass is turned <strong>ON</strong> in the Companion extension, then click Retry.';
+      } else if (isLocal) {
+        DOM.errorDesc.innerHTML = 'Stream blocked by browser security (CORS), or server returned an error without CORS headers.<br><br>Note: The Companion extension only runs on <code>iptv.moefqy.com</code>.';
+      } else {
+        DOM.errorDesc.innerHTML = 'Stream blocked by browser security (CORS), or server returned an error without CORS headers.<br><br><strong>Fix:</strong> Install and turn ON the Companion extension to play.';
+      }
     } catch (deadErr) {
-      // Server is completely unreachable
-      DOM.errorDesc.innerHTML = 'This stream server is completely offline or dead.<br><br>The channel is no longer broadcasting at this address.';
+      if (runId !== diagnoseRunId) return;
+      if (deadErr?.name === 'AbortError') {
+        DOM.errorDesc.innerHTML = 'Connection timed out.<br><br>This stream server is not responding and may be offline.';
+      } else {
+        DOM.errorDesc.innerHTML = 'Unable to reach this stream server.<br><br>The server may be offline, blocked by your network/ISP, or unreachable.';
+      }
     }
   }
 }
