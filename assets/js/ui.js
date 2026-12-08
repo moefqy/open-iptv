@@ -91,59 +91,36 @@ function renderFilterUI(modeContainer, sublistContainer, countries, categories, 
       btn.classList.remove('active');
     }
   });
-  // 2. Render sublist chips if not 'all'
+  // 2. Render primary country chips
   const wrap = document.getElementById('filter-sublist-wrap');
   if (wrap) wrap.style.display = 'block';
   sublistContainer.innerHTML = '';
   const frag = document.createDocumentFragment();
-  const isPlaylistMode = state.filterMode.startsWith('playlist-');
-  const primaryMode = 'country';
 
-  // "All" chip for current mode to clear selection
+  // "All" chip to clear country selection
   const clearChip = document.createElement('button');
   const isModeAllActive = state.country === 'all';
   clearChip.className = `filter-chip ${isModeAllActive ? 'active' : ''}`;
   clearChip.type = 'button';
   clearChip.textContent = 'All';
-  clearChip.onclick = () => onFilterSelect(primaryMode, 'all');
+  clearChip.onclick = () => onFilterSelect('country', 'all');
   frag.appendChild(clearChip);
-  if (primaryMode === 'country') {
-    for (const c of countries) {
-      const chip = document.createElement('button');
-      const isActive = Array.isArray(state.country) ? state.country.includes(c.id) : state.country === c.id;
-      chip.className = `filter-chip ${isActive ? 'active' : ''}`;
-      chip.type = 'button';
-      if (c.id === 'XX') {
-        chip.innerHTML = `Undefined <span class="chip-count">${c.count}</span>`;
-      } else {
-        chip.innerHTML = `${getCountryFlag(c.id)} ${escHtml(c.id.toUpperCase())} <span class="chip-count">${c.count}</span>`;
-      }
-      chip.onclick = () => onFilterSelect('country', c.id);
-      frag.appendChild(chip);
+
+  for (const c of countries) {
+    const chip = document.createElement('button');
+    const isActive = Array.isArray(state.country) ? state.country.includes(c.id) : state.country === c.id;
+    chip.className = `filter-chip ${isActive ? 'active' : ''}`;
+    chip.type = 'button';
+    if (c.id === 'XX') {
+      chip.innerHTML = `Undefined <span class="chip-count">${c.count}</span>`;
+    } else {
+      chip.innerHTML = `${getCountryFlag(c.id)} ${escHtml(c.id.toUpperCase())} <span class="chip-count">${c.count}</span>`;
     }
-  } else if (primaryMode === 'category') {
-    for (const c of categories) {
-      const chip = document.createElement('button');
-      const isActive = Array.isArray(state.category) ? state.category.includes(c.id) : state.category === c.id;
-      chip.className = `filter-chip ${isActive ? 'active' : ''}`;
-      chip.type = 'button';
-      chip.innerHTML = `${escHtml(c.label)} <span class="chip-count">${c.count}</span>`;
-      chip.onclick = () => onFilterSelect('category', c.id);
-      frag.appendChild(chip);
-    }
-  } else if (primaryMode === 'quality') {
-    for (const q of qualities) {
-      const chip = document.createElement('button');
-      const isActive = Array.isArray(state.quality) ? state.quality.includes(q.id) : state.quality === q.id;
-      chip.className = `filter-chip ${isActive ? 'active' : ''}`;
-      chip.type = 'button';
-      chip.innerHTML = `${escHtml(q.id.toUpperCase())} <span class="chip-count">${q.count}</span>`;
-      chip.onclick = () => onFilterSelect('quality', q.id);
-      frag.appendChild(chip);
-    }
+    chip.onclick = () => onFilterSelect('country', c.id);
+    frag.appendChild(chip);
   }
   sublistContainer.appendChild(frag);
-  // 3. Secondary Filter
+  // 3. Secondary Filter (Category / Quality)
   const secWrap = document.getElementById('secondary-filter-wrap');
   const secBtn = document.getElementById('secondary-filter-btn');
   const secGrid = document.getElementById('secondary-filter-grid');
@@ -151,96 +128,61 @@ function renderFilterUI(modeContainer, sublistContainer, countries, categories, 
   if (secWrap && secBtn && secGrid) {
     secWrap.style.display = 'flex';
     secGrid.innerHTML = '';
-      secGrid.className = 'secondary-filter-grid';
-      let availableOptions = [];
-      if (primaryMode === 'category') {
-        availableOptions = [
-          { val: 'country', label: 'Country' },
-          { val: 'quality', label: 'Quality' }
-        ];
-      } else if (primaryMode === 'quality') {
-        availableOptions = [
-          { val: 'country', label: 'Country' },
-          { val: 'category', label: 'Category' }
-        ];
-      } else {
-        availableOptions = [
-          { val: 'category', label: 'Category' },
-          { val: 'quality', label: 'Quality' }
-        ];
+    secGrid.className = 'secondary-filter-grid';
+    const availableOptions = [
+      { val: 'category', label: 'Category' },
+      { val: 'quality', label: 'Quality' }
+    ];
+
+    let secMode = state.secondaryFilterType;
+    if (!secMode || !availableOptions.find(o => o.val === secMode)) {
+      secMode = availableOptions[0].val;
+    }
+
+    const secTypeSelect = document.getElementById('secondary-filter-type-select');
+    if (secTypeSelect) {
+      secTypeSelect.innerHTML = '';
+
+      for (const opt of availableOptions) {
+        const o = document.createElement('option');
+        o.value = opt.val;
+        o.textContent = opt.label;
+        if (opt.val === secMode) o.selected = true;
+        secTypeSelect.appendChild(o);
       }
 
-      let secMode = state.secondaryFilterType;
-      if (!secMode || !availableOptions.find(o => o.val === secMode)) {
-        secMode = availableOptions[0].val;
-        // Since we are changing it dynamically, we should ensure app.js is using this mode
-        // But app.js will use state.secondaryFilterType, which might be null.
+      secTypeSelect.onchange = e => onFilterSelect('change_secondary_type', e.target.value);
+    }
+
+    const hasSecondary = state.secondaryFilters.country.length > 0 || state.secondaryFilters.category.length > 0 || state.secondaryFilters.quality.length > 0;
+    secBtn.classList.toggle('active', hasSecondary);
+
+    const df = document.createDocumentFragment();
+    secGrid.classList.remove('grid-mode', 'flex-mode');
+    secGrid.classList.add('flex-mode');
+
+    if (secMode === 'category') {
+      for (const c of categories) {
+        const btn = document.createElement('button');
+        const isSelected = state.secondaryFilters.category.includes(c.id);
+        btn.className = `filter-chip ${isSelected ? 'active' : ''}`;
+        btn.type = 'button';
+        btn.innerHTML = `${escHtml(c.label)} <span class="chip-count">${c.count}</span>`;
+        btn.onclick = () => onFilterSelect('toggle_secondary', c.id);
+        df.appendChild(btn);
       }
-
-      const secTypeSelect = document.getElementById('secondary-filter-type-select');
-      if (secTypeSelect) {
-        secTypeSelect.innerHTML = '';
-
-        for (const opt of availableOptions) {
-          const o = document.createElement('option');
-          o.value = opt.val;
-          o.textContent = opt.label;
-          if (opt.val === secMode) o.selected = true;
-          secTypeSelect.appendChild(o);
-        }
-
-        secTypeSelect.onchange = (e) => {
-          onFilterSelect('change_secondary_type', e.target.value);
-        };
+    } else if (secMode === 'quality') {
+      for (const q of qualities) {
+        const btn = document.createElement('button');
+        const isSelected = state.secondaryFilters.quality.includes(q.id);
+        btn.className = `filter-chip ${isSelected ? 'active' : ''}`;
+        btn.type = 'button';
+        btn.innerHTML = `${escHtml(q.id.toUpperCase())} <span class="chip-count">${q.count}</span>`;
+        btn.onclick = () => onFilterSelect('toggle_secondary', q.id);
+        df.appendChild(btn);
       }
-
-      const hasSecondary = state.secondaryFilters.country.length > 0 || state.secondaryFilters.category.length > 0 || state.secondaryFilters.quality.length > 0;
-
-      if (hasSecondary) {
-        secBtn.classList.add('active');
-      } else {
-        secBtn.classList.remove('active');
-      }
-
-      const df = document.createDocumentFragment();
-
-      secGrid.classList.remove('grid-mode', 'flex-mode');
-      if (secMode === 'country') {
-        secGrid.classList.add('grid-mode');
-        for (const c of countries) {
-          const btn = document.createElement('button');
-          const isSelected = state.secondaryFilters.country.includes(c.id);
-          btn.className = `filter-chip ${isSelected ? 'active' : ''}`;
-          btn.type = 'button';
-          const label = c.id === 'XX' ? 'Undefined' : `${getCountryFlag(c.id)} ${escHtml(c.id.toUpperCase())}`;
-          btn.innerHTML = `${label} <span class="chip-count">${c.count}</span>`;
-          btn.onclick = () => onFilterSelect('toggle_secondary', c.id);
-          df.appendChild(btn);
-        }
-      } else if (secMode === 'category') {
-        secGrid.classList.add('flex-mode');
-        for (const c of categories) {
-          const btn = document.createElement('button');
-          const isSelected = state.secondaryFilters.category.includes(c.id);
-          btn.className = `filter-chip ${isSelected ? 'active' : ''}`;
-          btn.type = 'button';
-          btn.innerHTML = `${escHtml(c.label)} <span class="chip-count">${c.count}</span>`;
-          btn.onclick = () => onFilterSelect('toggle_secondary', c.id);
-          df.appendChild(btn);
-        }
-      } else if (secMode === 'quality') {
-        secGrid.classList.add('flex-mode');
-        for (const q of qualities) {
-          const btn = document.createElement('button');
-          const isSelected = state.secondaryFilters.quality.includes(q.id);
-          btn.className = `filter-chip ${isSelected ? 'active' : ''}`;
-          btn.type = 'button';
-          btn.innerHTML = `${escHtml(q.id.toUpperCase())} <span class="chip-count">${q.count}</span>`;
-          btn.onclick = () => onFilterSelect('toggle_secondary', q.id);
-          df.appendChild(btn);
-        }
-      }
-      secGrid.appendChild(df);
+    }
+    secGrid.appendChild(df);
   }
 }
 // Pagination
@@ -331,7 +273,7 @@ function getPageRange(current, total) {
   return pages;
 }
 // Stats Bar
-function updateStatsBar(statsEl, { total, showing, page, perPage, filterMode, category, country, quality, secondaryFilters, search, onClearSearch, onClearCategory, onClearCountry, onClearQuality, onClearSecondary }) {
+function updateStatsBar(statsEl, { total, page, perPage, country, secondaryFilters, search, onClearSearch, onClearCountry, onClearSecondary }) {
   statsEl.innerHTML = '';
   const unit = total === 1 ? 'channel' : 'channels';
   const span = document.createElement('span');

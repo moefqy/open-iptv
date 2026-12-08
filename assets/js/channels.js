@@ -1,39 +1,6 @@
-// channels.js — Fetch, parse, filter, and paginate channel data
-let _allChannels = [];
-// Public API
-// Load channels (from cache if fresh, otherwise fetch M3U).
-async function loadChannels() {
-  // Pre-load of external playlists removed to avoid copyright issues
-  _allChannels = [];
-  return _allChannels;
-}
-// Assign unique clean slugs to all channels.
-function computeSlugs(channels) {
-  const counts = {};
-  for (const ch of channels) {
-    const countrySlug = ch.country ? ch.country.toLowerCase() : 'xx';
-    const nameSlug = (ch.name || 'unknown')
-      .replace(/[^a-z0-9\s]/gi, '')
-      .trim()
-      .replace(/\s+/g, '_')
-      .toLowerCase();
-    const baseSlug = `${countrySlug}-${nameSlug}`;
-
-    if (counts[baseSlug]) {
-      counts[baseSlug]++;
-      ch.slug = `${baseSlug}-${counts[baseSlug]}`;
-    } else {
-      counts[baseSlug] = 1;
-      ch.slug = baseSlug;
-    }
-  }
-}
-// Return all loaded channels.
-function getAllChannels() {
-  return _allChannels;
-}
+// channels.js — Channel aggregation, filtering, and pagination helpers
 // Derive unique category list from loaded channels.
-function getCategories(channelsList = _allChannels) {
+function getCategories(channelsList = []) {
   const counts = {};
   for (const ch of channelsList) {
     for (const cat of ch.categories) {
@@ -50,7 +17,7 @@ function getCategories(channelsList = _allChannels) {
     });
 }
 // Derive unique country list from loaded channels.
-function getCountries(userCountry = null, channelsList = _allChannels) {
+function getCountries(userCountry = null, channelsList = []) {
   const counts = {};
   for (const ch of channelsList) {
     const c = ch.country || 'XX';
@@ -81,7 +48,7 @@ function normalizeQuality(tag) {
   return null;
 }
 // Derive unique quality list from loaded channels.
-function getQualities(channelsList = _allChannels) {
+function getQualities(channelsList = []) {
   const counts = {};
   for (const ch of channelsList) {
     let hasBucket = false;
@@ -109,7 +76,7 @@ function getQualities(channelsList = _allChannels) {
     .sort((a, b) => (order[b.id] || 0) - (order[a.id] || 0));
 }
 // Filter channels by category, country, quality, and/or search string.
-function filterChannels({ channelsList = _allChannels, category = 'all', country = 'all', quality = 'all', search = '' }) {
+function filterChannels({ channelsList = [], category = 'all', country = 'all', quality = 'all', search = '' }) {
   let result = channelsList;
   if (category !== 'all') {
     const categories = Array.isArray(category) ? category : [category];
@@ -166,135 +133,10 @@ function paginate(channels, page = 1, perPage = 48) {
     total,
   };
 }
-// clearCache is now defined at the bottom with IndexedDB
 // Title-case a category id string.
 function formatCategory(cat) {
   return cat.split(/[-_\s]/)
     .map(w => w.charAt(0).toUpperCase() + w.slice(1))
     .join(' ');
 }
-// M3U Fetching & Parsing
-async function fetchFromM3U() {
-  const [resM3u, resApi] = await Promise.all([
-    fetch(M3U_URL),
-    fetch(API_URL).catch(() => null)
-  ]);
-
-  if (!resM3u.ok) throw new Error(`Failed to fetch channel list (HTTP ${resM3u.status})`);
-  const text = await resM3u.text();
-  let apiMap = new Map();
-  if (resApi && resApi.ok) {
-    try {
-      const apiData = await resApi.json();
-      for (const ch of apiData) {
-        if (ch.id) apiMap.set(ch.id, ch);
-      }
-      console.info(`[channels] Loaded ${apiMap.size} metadata records from API.`);
-    } catch (e) {
-      console.warn('[channels] Failed to parse API data', e);
-    }
-  }
-
-  const channels = await new Promise((resolve, reject) => {
-    const worker = new Worker('/assets/js/data-worker.js');
-    worker.onmessage = (e) => {
-      resolve(e.data.channels);
-      worker.terminate();
-    };
-    worker.onerror = (err) => {
-      reject(new Error('Web Worker failed to parse M3U.'));
-      worker.terminate();
-    };
-    worker.postMessage({ text, apiMapArray: Array.from(apiMap.entries()) });
-  });
-  console.info(`[channels] Parsed ${channels.length} channels from M3U via Web Worker.`);
-  return channels;
-}
-
-// -------------------------------------------------------
-// Cache helpers (IndexedDB)
-const DB_NAME = 'OpenIPTV_Cache';
-const DB_VERSION = 1;
-const STORE_NAME = 'channels';
-
-function getDB() {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = (e) => {
-      e.target.result.createObjectStore(STORE_NAME);
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-async function getCache() {
-  try {
-    const db = await getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.get(CACHE_KEY);
-      req.onsuccess = () => {
-        if (!req.result) return resolve(null);
-        const { ts, data } = req.result;
-        if (Date.now() - ts > CACHE_TTL) {
-          clearCache(); // invalidate
-          resolve(null);
-        } else {
-          resolve(data);
-        }
-      };
-      req.onerror = () => resolve(null);
-    });
-  } catch {
-    return null;
-  }
-}
-
-async function setCache(data) {
-  try {
-    const slim = data.map(ch => ({
-      id: ch.id,
-      name: ch.name,
-      logo: ch.logo,
-      tags: ch.tags,
-      categories: ch.categories,
-      country: ch.country,
-      languages: ch.languages,
-      url: ch.url,
-      isCustom: ch.isCustom,
-      slug: ch.slug,
-    }));
-
-    const db = await getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.put({ ts: Date.now(), data: slim }, CACHE_KEY);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
-  } catch (e) {
-    console.warn('[channels] IndexedDB write failed:', e);
-  }
-}
-
-async function clearCache() {
-  try {
-    const db = await getDB();
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).delete(CACHE_KEY);
-  } catch (e) { }
-}
-export {
-  loadChannels,
-  getAllChannels,
-  getCategories,
-  getCountries,
-  getQualities,
-  filterChannels,
-  paginate,
-  clearCache,
-  formatCategory,
-};
+export { getCategories, getCountries, getQualities, filterChannels, paginate, formatCategory };

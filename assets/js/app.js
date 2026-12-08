@@ -1,6 +1,6 @@
 // app.js — Home page entry point
 import { initTheme, toggleTheme } from './theme.js';
-import { loadChannels, getCategories, getCountries, getQualities, filterChannels, paginate } from './channels.js';
+import { getCategories, getCountries, getQualities, filterChannels, paginate } from './channels.js';
 import { getPlaylists, addPlaylist, updatePlaylist, deletePlaylist, fetchAndParseM3U } from './playlist.js';
 import {
   renderChannelGrid,
@@ -106,9 +106,16 @@ async function init() {
   bindEvents();
   // 5. Update playlist modal state
   refreshPlaylistModal();
-  // 6. Fetch user location
-  state.userCountry = await fetchUserCountry();
-  // 7. Load channels
+  // 6. Fetch user location in background (don't block channel loading)
+  fetchUserCountry().then(country => {
+    if (!country || country === state.userCountry) return;
+    state.userCountry = country;
+    if (state.allChannels.length > 0) {
+      state.countries = getCountries(state.userCountry, state.allChannels);
+      render();
+    }
+  });
+  // 7. Load channels immediately
   await loadAndRender();
 }
 // Rebuild aggregated channels and filter lists
@@ -231,30 +238,6 @@ function render() {
         state.category = 'all';
         state.quality = 'all';
         state.secondaryFilters = { country: [], category: [], quality: [] };
-      } else if (type === 'category') {
-        if (val === 'all') {
-          state.category = 'all';
-        } else {
-          let current = Array.isArray(state.category) ? state.category : [];
-          if (current.includes(val)) current = current.filter(x => x !== val);
-          else current.push(val);
-          state.category = current.length > 0 ? current : 'all';
-        }
-        state.country = 'all';
-        state.quality = 'all';
-        state.secondaryFilters = { country: [], category: [], quality: [] };
-      } else if (type === 'quality') {
-        if (val === 'all') {
-          state.quality = 'all';
-        } else {
-          let current = Array.isArray(state.quality) ? state.quality : [];
-          if (current.includes(val)) current = current.filter(x => x !== val);
-          else current.push(val);
-          state.quality = current.length > 0 ? current : 'all';
-        }
-        state.country = 'all';
-        state.category = 'all';
-        state.secondaryFilters = { country: [], category: [], quality: [] };
       } else if (type === 'toggle_secondary') {
         const secType = state.secondaryFilterType || 'category';
         if (state.secondaryFilters[secType].includes(val)) {
@@ -305,66 +288,40 @@ function render() {
       DOM.pagination.style.display = '';
       if (filtersBarWrap) filtersBarWrap.style.display = '';
       updateStatsBar(DOM.statsText, {
-      total,
-      page: currentPage,
-      perPage: state.perPage,
-      category: state.category,
-      country: state.country,
-      quality: state.quality,
-      secondaryFilters: state.secondaryFilters,
-      filterMode: state.filterMode,
-      search: state.search,
-      onClearSearch: () => {
-        if (DOM.searchInput) {
-          DOM.searchInput.value = '';
+        total,
+        page: currentPage,
+        perPage: state.perPage,
+        country: state.country,
+        secondaryFilters: state.secondaryFilters,
+        search: state.search,
+        onClearSearch: () => {
+          if (DOM.searchInput) DOM.searchInput.value = '';
+          if (DOM.searchClear) DOM.searchClear.style.display = 'none';
+          state.search = '';
+          state.page = 1;
+          saveSession();
+          render();
+        },
+        onClearCountry: val => {
+          if (val && Array.isArray(state.country)) {
+            state.country = state.country.filter(x => x !== val);
+            if (state.country.length === 0) state.country = 'all';
+          } else {
+            state.country = 'all';
+          }
+          state.page = 1;
+          saveSession();
+          render();
+        },
+        onClearSecondary: val => {
+          state.secondaryFilters.country = state.secondaryFilters.country.filter(x => x !== val);
+          state.secondaryFilters.category = state.secondaryFilters.category.filter(x => x !== val);
+          state.secondaryFilters.quality = state.secondaryFilters.quality.filter(x => x !== val);
+          state.page = 1;
+          saveSession();
+          render();
         }
-        state.search = '';
-        state.page = 1;
-        saveSession();
-        render();
-      },
-      onClearCategory: (val) => {
-        if (val && Array.isArray(state.category)) {
-          state.category = state.category.filter(x => x !== val);
-          if (state.category.length === 0) state.category = 'all';
-        } else {
-          state.category = 'all';
-        }
-        state.page = 1;
-        saveSession();
-        render();
-      },
-      onClearCountry: (val) => {
-        if (val && Array.isArray(state.country)) {
-          state.country = state.country.filter(x => x !== val);
-          if (state.country.length === 0) state.country = 'all';
-        } else {
-          state.country = 'all';
-        }
-        state.page = 1;
-        saveSession();
-        render();
-      },
-      onClearQuality: (val) => {
-        if (val && Array.isArray(state.quality)) {
-          state.quality = state.quality.filter(x => x !== val);
-          if (state.quality.length === 0) state.quality = 'all';
-        } else {
-          state.quality = 'all';
-        }
-        state.page = 1;
-        saveSession();
-        render();
-      },
-      onClearSecondary: (val) => {
-        state.secondaryFilters.country = state.secondaryFilters.country.filter(x => x !== val);
-        state.secondaryFilters.category = state.secondaryFilters.category.filter(x => x !== val);
-        state.secondaryFilters.quality = state.secondaryFilters.quality.filter(x => x !== val);
-        state.page = 1;
-        saveSession();
-        render();
-      }
-    });
+      });
     }
   }
 }

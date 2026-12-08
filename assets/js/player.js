@@ -1,7 +1,7 @@
 // player.js — Dedicated player page logic
 import { initTheme, toggleTheme } from './theme.js';
 import { getInitials, escHtml, showToast, isSafeImageUrl } from './ui.js';
-import { formatCategory, loadChannels } from './channels.js';
+import { formatCategory } from './channels.js';
 import { getPlaylists, fetchAndParseM3U } from './playlist.js';
 // DOM References
 const $ = id => document.getElementById(id);
@@ -15,10 +15,7 @@ const DOM = {
   backBtn: $('player-back-btn'),
   themeToggle: $('theme-toggle'),
   // Header
-  headerLogo: $('header-channel-logo'),
-  headerInitials: $('header-channel-initials'),
   headerName: $('header-channel-name'),
-  headerCountry: $('header-channel-country'),
   // Info panel
   infoLogo: $('info-channel-logo'),
   infoInitials: $('info-channel-initials'),
@@ -92,8 +89,6 @@ async function init() {
         showPlayerError(msg, false);
         return;
       }
-    } else {
-      allChannels = await loadChannels();
     }
     // Find the matching channel by slug (with fallback for legacy slugs)
     const legacySlug = name => (name || 'unknown').replace(/[^a-z0-9\s]/gi, '').trim().replace(/\s+/g, '_').toLowerCase();
@@ -203,25 +198,7 @@ function renderEpg(res) {
 }
 // Populate Header
 function populateHeader(ch) {
-  const initials = getInitials(ch.name);
   if (DOM.headerName) DOM.headerName.textContent = ch.name;
-  if (ch.logo && DOM.headerLogo) {
-    DOM.headerLogo.src = ch.logo;
-    DOM.headerLogo.alt = `${ch.name} logo`;
-    DOM.headerLogo.onerror = function () {
-      this.classList.add('errored');
-      if (DOM.headerInitials) {
-        DOM.headerInitials.style.display = 'flex';
-        DOM.headerInitials.textContent = initials;
-      }
-    };
-  } else {
-    if (DOM.headerLogo) DOM.headerLogo.style.display = 'none';
-    if (DOM.headerInitials) {
-      DOM.headerInitials.style.display = 'flex';
-      DOM.headerInitials.textContent = initials;
-    }
-  }
 }
 // Populate Info Panel
 function populateInfoPanel(ch) {
