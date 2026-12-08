@@ -124,11 +124,21 @@ function deletePlaylist(id) {
   savePlaylists(playlists);
 }
 
+// Fetch and parse a remote M3U playlist with timeout
 async function fetchAndParseM3U(url) {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`Failed to fetch playlist (HTTP ${response.status})`);
-  const text = await response.text();
-  return parseM3U(text);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) throw new Error(`Failed to fetch playlist (HTTP ${response.status})`);
+    const text = await response.text();
+    return parseM3U(text);
+  } catch (err) {
+    if (err?.name === 'AbortError') throw new Error('Request timed out while loading playlist');
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Deterministic 32-bit FNV-1a hash (6 hex chars) for non-Latin slug fallback
@@ -139,6 +149,20 @@ function shortHash(str) {
     h = Math.imul(h, 0x01000193);
   }
   return (h >>> 0).toString(16).padStart(8, '0').slice(0, 6);
+}
+
+// Deterministic 64-bit hex hash (16 hex chars) for unique channel IDs
+function hashId(str) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x050c5d1f;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c;
+    h2 = Math.imul(h2, 0x01000193 ^ (i & 0xff));
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
 }
 
 // Build a clean, URL-safe base slug prefixed with country code
@@ -190,8 +214,6 @@ function parseM3U(text) {
           }
         }
 
-        current.id = `custom-${btoa(encodeURIComponent(line)).slice(0, 16)}`;
-
         const baseSlug = buildBaseSlug(current.name, current.country, line);
         let slug = baseSlug;
         if (usedSlugs.has(slug)) {
@@ -201,6 +223,7 @@ function parseM3U(text) {
         }
         usedSlugs.add(slug);
         current.slug = slug;
+        current.id = `custom-${hashId(`${slug}|${line}`)}`;
 
         current.isCustom = true;
         channels.push(current);

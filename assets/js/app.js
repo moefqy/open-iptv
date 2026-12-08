@@ -110,6 +110,30 @@ async function init() {
   // 7. Load channels
   await loadAndRender();
 }
+// Rebuild aggregated channels and filter lists
+function rebuildAggregatedState() {
+  state.allChannels = Object.values(state.customChannels).flat();
+  state.countries = getCountries(state.userCountry, state.allChannels);
+  state.categories = getCategories(state.allChannels);
+  state.qualities = getQualities(state.allChannels);
+}
+// Reset active filters and pagination
+function resetFilters() {
+  state.country = 'all';
+  state.category = 'all';
+  state.quality = 'all';
+  state.secondaryFilters = { country: [], category: [], quality: [] };
+  state.page = 1;
+}
+// Validate http/https URL format
+function isValidHttpUrl(str) {
+  try {
+    const parsed = new URL(str);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 // Load & Render (called on init and after state changes)
 async function loadAndRender(forceReload = false) {
   try {
@@ -118,7 +142,7 @@ async function loadAndRender(forceReload = false) {
       const playlists = getPlaylists();
       state.customChannels = {};
 
-      const promises = playlists.map(async (p) => {
+      const promises = playlists.map(async p => {
         try {
           const chs = await fetchAndParseM3U(p.url);
           chs.forEach(ch => {
@@ -134,10 +158,7 @@ async function loadAndRender(forceReload = false) {
       });
 
       await Promise.all(promises);
-      state.allChannels = Object.values(state.customChannels).flat();
-      state.countries = getCountries(state.userCountry, state.allChannels);
-      state.categories = getCategories(state.allChannels);
-      state.qualities = getQualities(state.allChannels);
+      rebuildAggregatedState();
     }
     render();
   } catch (err) {
@@ -356,37 +377,7 @@ function bindEvents() {
 
     if (newMode !== state.filterMode) {
       state.filterMode = newMode;
-
-      if (state.filterMode === 'all') {
-        state.country = 'all';
-        state.category = 'all';
-        state.quality = 'all';
-        state.secondaryFilter = [];
-      } else if (state.filterMode === 'country') {
-        state.category = 'all';
-        state.quality = 'all';
-        state.secondaryFilter = [];
-      } else if (state.filterMode === 'category') {
-        state.country = 'all';
-        state.quality = 'all';
-        state.secondaryFilter = [];
-      } else if (state.filterMode === 'quality') {
-        state.country = 'all';
-        state.category = 'all';
-        state.secondaryFilter = [];
-      } else if (state.filterMode === 'custom') {
-        state.country = 'all';
-        state.category = 'all';
-        state.quality = 'all';
-        state.secondaryFilter = [];
-      } else if (state.filterMode.startsWith('playlist-')) {
-        state.country = 'all';
-        state.category = 'all';
-        state.quality = 'all';
-        state.secondaryFilter = [];
-      }
-
-      state.page = 1;
+      resetFilters();
       saveSession();
       render();
     }
@@ -497,28 +488,55 @@ function bindEvents() {
       showToast('Please enter a playlist URL', 'error');
       return;
     }
-    if (!url.startsWith('http')) {
-      showToast('URL must start with http:// or https://', 'error');
+    if (!isValidHttpUrl(url)) {
+      showToast('Please enter a valid http:// or https:// URL', 'error');
       return;
     }
+
+    const existing = id ? getPlaylists().find(p => p.id === id) : null;
+    const isRenameOnly = Boolean(existing && existing.url === url && state.customChannels[id]?.length > 0);
+
     DOM.playlistSave.disabled = true;
     DOM.playlistSave.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Loading...';
     try {
-      if (id) {
-        updatePlaylist(id, name, url);
-        state.filterMode = id;
+      let parsedChannels;
+      if (isRenameOnly) {
+        parsedChannels = state.customChannels[id];
       } else {
-        const newId = addPlaylist(name, url);
-        state.filterMode = newId;
+        parsedChannels = await fetchAndParseM3U(url);
+        if (parsedChannels.length === 0) {
+          showToast('No valid channels found in this playlist URL', 'error');
+          return;
+        }
       }
 
+      let targetId;
+      if (id) {
+        updatePlaylist(id, name, url);
+        targetId = id;
+      } else {
+        targetId = addPlaylist(name, url);
+      }
+
+      const savedPlaylist = getPlaylists().find(p => p.id === targetId);
+      parsedChannels.forEach(ch => {
+        ch.playlistId = targetId;
+        ch.playlistSlug = savedPlaylist?.slug || targetId;
+        ch.playlistName = savedPlaylist?.name || 'Unnamed Playlist';
+      });
+      state.customChannels[targetId] = parsedChannels;
+      state.filterMode = targetId;
+      resetFilters();
+      rebuildAggregatedState();
+      saveSession();
+
       DOM.playlistDialog?.close();
-      showSkeletons(DOM.grid, 24);
-      await loadAndRender(true);
-      showToast('Playlist saved successfully', 'success');
       refreshPlaylistModal();
+      render();
+      showToast(isRenameOnly ? 'Playlist renamed' : `Playlist saved (${parsedChannels.length} channels)`, 'success');
     } catch (e) {
-      showToast('Failed to save playlist: ' + e.message, 'error');
+      const msg = e instanceof TypeError ? 'Could not fetch playlist (network or CORS error)' : (e.message || 'Unknown error');
+      showToast('Failed to load playlist: ' + msg, 'error');
     } finally {
       DOM.playlistSave.disabled = false;
       DOM.playlistSave.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i> Save Playlist';
@@ -550,11 +568,14 @@ function bindEvents() {
       DOM.playlistInput.value = playlist.url;
     } else if (btn.classList.contains('delete')) {
       deletePlaylist(id);
+      delete state.customChannels[id];
       if (state.filterMode === id) {
         state.filterMode = 'all';
+        resetFilters();
       }
-      showSkeletons(DOM.grid, 24);
-      await loadAndRender(true);
+      rebuildAggregatedState();
+      saveSession();
+      render();
       showToast('Custom playlist removed');
       refreshPlaylistModal();
     }
@@ -614,31 +635,51 @@ function refreshPlaylistModal() {
     }
   }
 }
-// Session persistence (search + category across page nav)
+// Session persistence (filters + search + page across page nav)
 function saveSession() {
   sessionStorage.setItem('open-iptv-session', JSON.stringify({
     filterMode: state.filterMode,
     country: state.country,
     category: state.category,
     quality: state.quality,
+    secondaryFilterType: state.secondaryFilterType,
+    secondaryFilters: state.secondaryFilters,
     search: state.search,
     page: state.page,
   }));
 }
+// Restore saved filters, search, and page from sessionStorage
 function restoreSession() {
   try {
     const raw = sessionStorage.getItem('open-iptv-session');
     if (!raw) return;
     const s = JSON.parse(raw);
-    state.filterMode = s.filterMode || 'all';
-    state.country = s.country || 'all';
-    state.category = s.category || 'all';
-    state.quality = s.quality || 'all';
-    state.search = s.search || '';
-    state.page = s.page || 1;
+    const playlists = getPlaylists();
+    const savedMode = s.filterMode || 'all';
+    const isValidMode = savedMode === 'all' || playlists.some(p => p.id === savedMode);
+
+    if (isValidMode) {
+      state.filterMode = savedMode;
+      state.country = s.country || 'all';
+      state.category = s.category || 'all';
+      state.quality = s.quality || 'all';
+      if (s.secondaryFilters && typeof s.secondaryFilters === 'object') {
+        state.secondaryFilters = {
+          country: Array.isArray(s.secondaryFilters.country) ? s.secondaryFilters.country : [],
+          category: Array.isArray(s.secondaryFilters.category) ? s.secondaryFilters.category : [],
+          quality: Array.isArray(s.secondaryFilters.quality) ? s.secondaryFilters.quality : [],
+        };
+      }
+      state.secondaryFilterType = ['country', 'category', 'quality'].includes(s.secondaryFilterType) ? s.secondaryFilterType : null;
+      state.page = Number.isInteger(s.page) && s.page > 0 ? s.page : 1;
+    } else {
+      state.filterMode = 'all';
+      resetFilters();
+    }
+
+    state.search = typeof s.search === 'string' ? s.search : '';
     if (DOM.searchInput) DOM.searchInput.value = state.search;
-    if (state.search && DOM.searchClear) DOM.searchClear.classList.add('visible');
-    if (state.search && DOM.searchWrap) DOM.searchWrap.classList.remove('collapsed');
+    if (DOM.searchClear) DOM.searchClear.style.display = state.search ? 'block' : 'none';
   } catch { /* ignore */ }
 }
 // Boot

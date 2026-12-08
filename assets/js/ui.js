@@ -327,11 +327,15 @@ function getPageRange(current, total) {
 // Stats Bar
 function updateStatsBar(statsEl, { total, showing, page, perPage, filterMode, category, country, quality, secondaryFilters, search, onClearSearch, onClearCategory, onClearCountry, onClearQuality, onClearSecondary }) {
   statsEl.innerHTML = '';
-  const start = (page - 1) * perPage + 1;
-  const end = Math.min(page * perPage, total);
-
+  const unit = total === 1 ? 'channel' : 'channels';
   const span = document.createElement('span');
-  span.innerHTML = `Showing <strong>${start}&ndash;${end}</strong> of <strong>${total}</strong> channels`;
+  if (total === 0) {
+    span.innerHTML = 'Showing <strong>0</strong> channels';
+  } else {
+    const start = (page - 1) * perPage + 1;
+    const end = Math.min(page * perPage, total);
+    span.innerHTML = `Showing <strong>${start}&ndash;${end}</strong> of <strong>${total}</strong> ${unit}`;
+  }
   statsEl.appendChild(span);
 
   const createChip = (text, onClear) => {
@@ -445,8 +449,9 @@ function showToast(message, type = 'default', duration = 3000) {
     toast = document.createElement('div');
     toast.id = 'app-toast';
     toast.className = 'toast';
-    document.body.appendChild(toast);
   }
+  const host = document.querySelector('dialog[open]') || document.body;
+  if (toast.parentElement !== host) host.appendChild(toast);
   toast.textContent = message;
   toast.className = `toast ${type}`;
   requestAnimationFrame(() => {
