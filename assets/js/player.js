@@ -19,11 +19,22 @@ const DOM = {
   // Header
   headerName: $('header-channel-name'),
   openDrawerBtn: $('open-drawer-btn'),
+  mvToggleBtn: $('mv-toggle-btn'),
+  // Multi-View
+  mainContent: $('main-content'),
+  mvToolbar: $('mv-toolbar'),
+  mvToolbarHide: $('mv-toolbar-hide'),
+  mvGrid: $('mv-grid'),
+  mvSlot0: $('mv-slot-0'),
+  mvBar0: $('mv-bar-0'),
+  mvEmpty0: $('mv-empty-0'),
   // Drawer
   prevBtn: $('prev-channel-btn'),
   nextBtn: $('next-channel-btn'),
   drawerBackdrop: $('channel-drawer-backdrop'),
   drawer: $('channel-drawer'),
+  drawerTargetBanner: $('drawer-target-banner'),
+  drawerTargetLabel: $('drawer-target-label'),
   drawerTitle: $('drawer-playlist-title'),
   drawerPlaylistWrap: $('drawer-playlist-wrap'),
   drawerPlaylistSelect: $('drawer-playlist-select'),
@@ -62,6 +73,17 @@ let epgActiveListener = null;
 let epgActiveTimer = null;
 const DRAWER_ROW_H = 58;
 const DRAWER_OVERSCAN = 8;
+let mvLayout = 1;
+let mvBarOpen = false;
+let mvFocusedSlot = 0;
+let mvSyncingAudio = false;
+let drawerTargetSlot = 0;
+const mvSlots = [
+  { index: 0, channel: null, playlist: null, channels: [] },
+  { index: 1, channel: null, playlist: null, channels: [], el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, hls: null, safariAbort: null },
+  { index: 2, channel: null, playlist: null, channels: [], el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, hls: null, safariAbort: null },
+  { index: 3, channel: null, playlist: null, channels: [], el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, hls: null, safariAbort: null },
+];
 // Detect Companion Extension when content.js signals ready
 window.addEventListener('message', event => {
   if (event.source !== window || !event.data) return;
@@ -157,6 +179,7 @@ function updateSwitcherControls() {
   const total = currentPlaylistChannels.length;
   const canShowDrawer = total > 1 || getPlaylists().length > 1;
   if (DOM.openDrawerBtn) DOM.openDrawerBtn.hidden = !canShowDrawer;
+  if (DOM.mvToggleBtn) DOM.mvToggleBtn.hidden = !canShowDrawer;
   const idx = currentPlaylistChannels.findIndex(ch => ch.id === currentChannel?.id);
   const canStep = total > 1 && idx !== -1;
   if (DOM.prevBtn) {
@@ -170,11 +193,454 @@ function updateSwitcherControls() {
     DOM.nextBtn.title = nextCh ? `Next: ${nextCh.name}` : 'Next channel';
   }
 }
+// Sync header, channel info, favorite button, and EPG to the focused slot
+function syncFocusedMetadata(slotIndex) {
+  const slot = mvSlots[slotIndex];
+  if (!slot?.channel) return;
+  currentChannel = slot.channel;
+  currentPlaylist = slot.playlist;
+  currentPlaylistChannels = slot.channels;
+  document.title = `${slot.channel.name} | Open IPTV`;
+  syncFavoriteButton();
+  populateHeader(slot.channel);
+  populateInfoPanel(slot.channel);
+  updateSwitcherControls();
+  resetEpgPanel();
+  fetchEpgData(slot.channel.tvgId || slot.channel.id);
+}
+// Return the <video> element owned by the given slot index
+function getSlotVideo(slotIndex) {
+  return slotIndex === 0 ? DOM.video : mvSlots[slotIndex]?.video || null;
+}
+// Sync Multi-View slot focus rings, audio icons, overlay bars, and empty states
+function syncMultiViewSlotUI() {
+  const isMV = mvLayout > 1;
+  if (DOM.mvSlot0) {
+    const ch0 = mvSlots[0].channel;
+    const focused0 = isMV && mvFocusedSlot === 0 && Boolean(ch0);
+    DOM.mvSlot0.classList.toggle('mv-focused', focused0);
+    if (DOM.mvEmpty0) DOM.mvEmpty0.hidden = !isMV || Boolean(ch0);
+    if (DOM.mvBar0) {
+      DOM.mvBar0.hidden = !isMV || !ch0;
+      const nameEl = DOM.mvBar0.querySelector('.mv-tile-name');
+      if (nameEl) nameEl.textContent = ch0?.name || '';
+      const audioIcon = DOM.mvBar0.querySelector('.mv-audio-pill i');
+      if (audioIcon) audioIcon.className = `fa-solid ${focused0 && !DOM.video?.muted ? 'fa-volume-high' : 'fa-volume-xmark'}`;
+    }
+  }
+  for (let i = 1; i < mvSlots.length; i++) {
+    const slot = mvSlots[i];
+    if (!slot.el) continue;
+    const ch = slot.channel;
+    const focused = isMV && mvFocusedSlot === i && Boolean(ch);
+    slot.el.classList.toggle('mv-focused', focused);
+    if (slot.emptyEl) slot.emptyEl.hidden = Boolean(ch);
+    if (slot.barEl) {
+      slot.barEl.hidden = !ch;
+      const nameEl = slot.barEl.querySelector('.mv-tile-name');
+      if (nameEl) nameEl.textContent = ch?.name || '';
+      const audioIcon = slot.barEl.querySelector('.mv-audio-pill i');
+      if (audioIcon) audioIcon.className = `fa-solid ${focused && !slot.video?.muted ? 'fa-volume-high' : 'fa-volume-xmark'}`;
+    }
+  }
+}
+// Enforce single-screen audio focus across active Multi-View slots
+function setFocusedSlot(slotIndex, { toggleMuteIfSame = false } = {}) {
+  if (slotIndex < 0 || slotIndex >= mvLayout || !mvSlots[slotIndex]?.channel) return;
+  if (toggleMuteIfSame && slotIndex === mvFocusedSlot) {
+    const v = getSlotVideo(slotIndex);
+    if (v) {
+      mvSyncingAudio = true;
+      v.muted = !v.muted;
+      mvSyncingAudio = false;
+    }
+    syncMultiViewSlotUI();
+    return;
+  }
+  mvFocusedSlot = slotIndex;
+  mvSyncingAudio = true;
+  for (let i = 0; i < mvLayout; i++) {
+    const v = getSlotVideo(i);
+    if (v) v.muted = i !== mvFocusedSlot;
+  }
+  mvSyncingAudio = false;
+  syncMultiViewSlotUI();
+  syncFocusedMetadata(mvFocusedSlot);
+}
+// Stop playback and release HLS/iframe resources on primary Slot 0
+function stopPrimaryPlayback() {
+  diagnoseRunId++;
+  hideLoading();
+  hideError();
+  if (DOM.video) {
+    DOM.video.pause();
+    DOM.video.removeAttribute('src');
+    DOM.video.load();
+  }
+  if (hlsInstance) {
+    hlsInstance.destroy();
+    hlsInstance = null;
+  }
+  if (safariAbortController) {
+    safariAbortController.abort();
+    safariAbortController = null;
+  }
+  if (DOM.iframe) {
+    DOM.iframe.style.display = 'none';
+    DOM.iframe.src = '';
+  }
+}
+// Stop playback and release HLS/iframe resources on a secondary slot
+function stopSecondarySlotPlayback(slot) {
+  if (!slot) return;
+  if (slot.hls) {
+    slot.hls.destroy();
+    slot.hls = null;
+  }
+  if (slot.safariAbort) {
+    slot.safariAbort.abort();
+    slot.safariAbort = null;
+  }
+  if (slot.video) {
+    slot.video.pause();
+    slot.video.removeAttribute('src');
+    slot.video.load();
+  }
+  if (slot.iframe) {
+    slot.iframe.style.display = 'none';
+    slot.iframe.src = '';
+  }
+  slot.loadingEl?.classList.add('hidden');
+  slot.errorEl?.classList.remove('visible');
+}
+// Show an error overlay inside a secondary Multi-View tile
+function showSecondarySlotError(slot, message, showRetry = true) {
+  slot.loadingEl?.classList.add('hidden');
+  slot.errorEl?.classList.add('visible');
+  if (slot.errorDesc) slot.errorDesc.innerHTML = message;
+  if (slot.retryBtn) slot.retryBtn.style.display = showRetry ? '' : 'none';
+}
+// Start lightweight HLS or embed playback inside a secondary Multi-View tile
+function startSecondarySlotPlayback(slot) {
+  const channel = slot.channel;
+  const video = slot.video;
+  const iframe = slot.iframe;
+  if (!channel || !video) return;
+  stopSecondarySlotPlayback(slot);
+  slot.loadingEl?.classList.remove('hidden');
+  slot.errorEl?.classList.remove('visible');
+
+  let url = channel.url;
+  if (/^(?:rtsps?|rtp):\/\//i.test(url)) {
+    video.style.display = 'none';
+    showSecondarySlotError(slot, 'RTSP/RTP streams cannot play in web browsers.', false);
+    return;
+  }
+  if (isDashUrl(url)) {
+    video.style.display = 'none';
+    showSecondarySlotError(slot, 'MPEG-DASH (.mpd) streams are not supported here.', false);
+    return;
+  }
+  if (url.startsWith('http://') && url.includes('github.io')) {
+    url = url.replace(/^http:\/\//i, 'https://');
+  }
+
+  const twitchMatch = url.match(/twitch\.tv\/([a-zA-Z0-9_]+)/);
+  if (twitchMatch && iframe) {
+    video.style.display = 'none';
+    iframe.style.display = 'block';
+    iframe.src = `https://player.twitch.tv/?channel=${twitchMatch[1]}&parent=${window.location.hostname}&muted=${slot.index !== mvFocusedSlot}`;
+    slot.loadingEl?.classList.add('hidden');
+    return;
+  }
+  const ytMatch = url.match(/(?:youtube\.com|youtu\.be)/i);
+  if (ytMatch) {
+    video.style.display = 'none';
+    let embedUrl = null;
+    const videoIdMatch = url.match(/(?:watch\?v=|youtu\.be\/|embed\/)([a-zA-Z0-9_-]{11})/);
+    const channelIdMatch = url.match(/channel\/([a-zA-Z0-9_-]+)/);
+    const muteFlag = slot.index !== mvFocusedSlot ? 1 : 0;
+    if (videoIdMatch) embedUrl = `https://www.youtube.com/embed/${videoIdMatch[1]}?autoplay=1&mute=${muteFlag}`;
+    else if (channelIdMatch) embedUrl = `https://www.youtube.com/embed/live_stream?channel=${channelIdMatch[1]}&autoplay=1&mute=${muteFlag}`;
+    if (embedUrl && iframe) {
+      iframe.style.display = 'block';
+      iframe.src = embedUrl;
+      slot.loadingEl?.classList.add('hidden');
+    } else {
+      showSecondarySlotError(slot, 'This YouTube Live stream cannot be embedded.', false);
+    }
+    return;
+  }
+
+  video.style.display = 'block';
+  mvSyncingAudio = true;
+  video.muted = slot.index !== mvFocusedSlot;
+  mvSyncingAudio = false;
+
+  if (window.Hls && Hls.isSupported()) {
+    const hls = new Hls({
+      enableWorker: false,
+      lowLatencyMode: true,
+      backBufferLength: 10,
+      maxBufferLength: 15,
+      maxMaxBufferLength: 30,
+      maxBufferSize: 20 * 1000 * 1000,
+      manifestLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 10000, timeoutRetry: null, errorRetry: null } },
+      playlistLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 10000, timeoutRetry: null, errorRetry: null } },
+    });
+    hls.loadSource(url);
+    hls.attachMedia(video);
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      slot.loadingEl?.classList.add('hidden');
+      video.play().catch(() => { });
+    });
+    let mediaRecoveryAttempted = false;
+    hls.on(Hls.Events.ERROR, (_, data) => {
+      if (!data.fatal) return;
+      const httpStatus = data.response?.code || 0;
+      if (data.type === Hls.ErrorTypes.MEDIA_ERROR && data.details !== Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR && !mediaRecoveryAttempted) {
+        mediaRecoveryAttempted = true;
+        hls.recoverMediaError();
+        return;
+      }
+      hls.destroy();
+      if (slot.hls === hls) slot.hls = null;
+      if (httpStatus > 0) {
+        showSecondarySlotError(slot, formatHttpError(httpStatus, data.details === Hls.ErrorDetails.KEY_LOAD_ERROR), true);
+      } else if (data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT || data.details === Hls.ErrorDetails.LEVEL_LOAD_TIMEOUT) {
+        showSecondarySlotError(slot, 'Connection timed out. Stream may be offline.', true);
+      } else if (data.type === Hls.ErrorTypes.KEY_SYSTEM_ERROR) {
+        showSecondarySlotError(slot, 'This stream is DRM-encrypted.', false);
+      } else {
+        showSecondarySlotError(slot, 'Stream unavailable or blocked by CORS.', true);
+      }
+    });
+    slot.hls = hls;
+  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    slot.safariAbort = new AbortController();
+    const { signal } = slot.safariAbort;
+    video.src = url;
+    video.addEventListener('loadedmetadata', () => {
+      slot.loadingEl?.classList.add('hidden');
+      video.play().catch(() => { });
+    }, { once: true, signal });
+    video.addEventListener('error', () => {
+      showSecondarySlotError(slot, 'Stream could not be loaded.', true);
+    }, { once: true, signal });
+  } else {
+    showSecondarySlotError(slot, 'Your browser does not support HLS streaming.', false);
+  }
+}
+// Create and mount the tile DOM for a secondary Multi-View slot
+function ensureSecondarySlotDom(index) {
+  const slot = mvSlots[index];
+  if (!slot || slot.el || !DOM.mvGrid) return;
+  const el = document.createElement('div');
+  el.className = 'mv-slot mv-slot--secondary';
+  el.dataset.slot = String(index);
+  el.innerHTML = `
+    <video controls playsinline aria-label="Screen ${index + 1} player"></video>
+    <iframe class="player-iframe-hidden" allowfullscreen allow="autoplay; encrypted-media"></iframe>
+    <div class="video-loading hidden" role="status" aria-live="polite">
+      <div class="loading-spinner" aria-hidden="true"></div>
+      <span class="loading-label">Connecting...</span>
+    </div>
+    <div class="video-error" role="alert" aria-live="assertive">
+      <div class="video-error__icon"><i class="fa-solid fa-circle-exclamation" aria-hidden="true"></i></div>
+      <div class="video-error__title">Stream Unavailable</div>
+      <p class="video-error__desc">The stream could not be loaded.</p>
+      <button class="btn btn-primary mv-retry-btn" type="button"><i class="fa-solid fa-rotate-right" aria-hidden="true"></i> Retry</button>
+    </div>
+    <div class="mv-tile-bar" hidden>
+      <button class="mv-audio-pill" type="button" data-mv-action="audio" data-slot="${index}" title="Switch audio to Screen ${index + 1}">
+        <i class="fa-solid fa-volume-xmark" aria-hidden="true"></i>
+        <span class="mv-tile-name"></span>
+      </button>
+      <div class="mv-tile-actions">
+        <button class="mv-tile-btn" type="button" data-mv-action="swap" data-slot="${index}" aria-label="Change channel" title="Change channel">
+          <i class="fa-solid fa-list-ul" aria-hidden="true"></i>
+        </button>
+        <button class="mv-tile-btn" type="button" data-mv-action="expand" data-slot="${index}" aria-label="Expand to single view" title="Expand to single view">
+          <i class="fa-solid fa-expand" aria-hidden="true"></i>
+        </button>
+        <button class="mv-tile-btn" type="button" data-mv-action="clear" data-slot="${index}" aria-label="Clear screen" title="Clear screen">
+          <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+        </button>
+      </div>
+    </div>
+    <button class="mv-empty-slot" type="button" data-mv-action="swap" data-slot="${index}">
+      <span class="mv-empty-icon"><i class="fa-solid fa-plus" aria-hidden="true"></i></span>
+      <span class="mv-empty-label">Add Channel · Screen ${index + 1}</span>
+    </button>
+  `;
+  slot.el = el;
+  slot.video = el.querySelector('video');
+  slot.iframe = el.querySelector('iframe');
+  slot.loadingEl = el.querySelector('.video-loading');
+  slot.errorEl = el.querySelector('.video-error');
+  slot.errorDesc = el.querySelector('.video-error__desc');
+  slot.retryBtn = el.querySelector('.mv-retry-btn');
+  slot.barEl = el.querySelector('.mv-tile-bar');
+  slot.emptyEl = el.querySelector('.mv-empty-slot');
+  slot.retryBtn?.addEventListener('click', () => {
+    if (slot.channel) startSecondarySlotPlayback(slot);
+  });
+  slot.video?.addEventListener('volumechange', () => {
+    if (mvLayout <= 1 || mvSyncingAudio || !slot.channel) return;
+    if (!slot.video.muted && mvFocusedSlot !== index) setFocusedSlot(index);
+    else if (mvFocusedSlot === index) syncMultiViewSlotUI();
+  });
+  DOM.mvGrid.appendChild(el);
+}
+// Destroy playback and remove DOM for a secondary Multi-View slot
+function destroySecondarySlot(index) {
+  const slot = mvSlots[index];
+  if (!slot) return;
+  stopSecondarySlotPlayback(slot);
+  slot.el?.remove();
+  slot.channel = null;
+  slot.playlist = null;
+  slot.channels = [];
+  slot.el = null;
+  slot.video = null;
+  slot.iframe = null;
+  slot.loadingEl = null;
+  slot.errorEl = null;
+  slot.errorDesc = null;
+  slot.retryBtn = null;
+  slot.barEl = null;
+  slot.emptyEl = null;
+}
+// Sync Multi-View toolbar visibility and header toggle button state
+function syncMultiViewToolbarUI() {
+  if (DOM.mvToolbar) DOM.mvToolbar.hidden = !mvBarOpen;
+  if (DOM.mvToggleBtn) {
+    DOM.mvToggleBtn.classList.toggle('active', mvBarOpen || mvLayout > 1);
+    DOM.mvToggleBtn.setAttribute('aria-pressed', String(mvBarOpen));
+  }
+  DOM.mvToolbar?.querySelectorAll('.mv-layout-btn').forEach(btn => {
+    const active = Number(btn.dataset.layout) === mvLayout;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+}
+// Switch active Multi-View screen count (1, 2, or 4) without resetting existing slots
+function setMultiViewLayout(nextLayout) {
+  if (![1, 2, 4].includes(nextLayout) || nextLayout === mvLayout) {
+    syncMultiViewToolbarUI();
+    return;
+  }
+  mvLayout = nextLayout;
+  if (DOM.mvGrid) DOM.mvGrid.className = `mv-grid mv-layout-${mvLayout}`;
+  DOM.mainContent?.classList.toggle('is-multiview', mvLayout > 1);
+
+  if (mvLayout === 1) {
+    const target = mvSlots[mvFocusedSlot]?.channel ? mvSlots[mvFocusedSlot] : mvSlots.find(s => s.channel);
+    const shouldPromoteToSlot0 = target && (target.index !== 0 || !mvSlots[0].channel);
+    const promoted = shouldPromoteToSlot0 ? { channel: target.channel, playlist: target.playlist, channels: target.channels } : null;
+    for (let i = 1; i < mvSlots.length; i++) destroySecondarySlot(i);
+    mvFocusedSlot = 0;
+    if (promoted) {
+      loadChannelIntoPlayer(promoted.channel, promoted.playlist, promoted.channels, { pushHistory: true });
+    } else if (mvSlots[0].channel) {
+      mvSyncingAudio = true;
+      if (DOM.video) DOM.video.muted = false;
+      mvSyncingAudio = false;
+      syncFocusedMetadata(0);
+    }
+    syncMultiViewSlotUI();
+    syncMultiViewToolbarUI();
+    return;
+  }
+
+  for (let i = mvLayout; i < mvSlots.length; i++) destroySecondarySlot(i);
+  for (let i = 1; i < mvLayout; i++) ensureSecondarySlotDom(i);
+  if (mvFocusedSlot >= mvLayout || !mvSlots[mvFocusedSlot]?.channel) {
+    const firstFilled = mvSlots.slice(0, mvLayout).findIndex(s => s.channel);
+    mvFocusedSlot = firstFilled >= 0 ? firstFilled : 0;
+  }
+  mvSyncingAudio = true;
+  for (let i = 0; i < mvLayout; i++) {
+    const v = getSlotVideo(i);
+    if (v) v.muted = i !== mvFocusedSlot;
+  }
+  mvSyncingAudio = false;
+  syncMultiViewSlotUI();
+  syncMultiViewToolbarUI();
+  syncFocusedMetadata(mvFocusedSlot);
+}
+// Load a chosen channel into a specific Multi-View slot (0..3)
+function assignChannelToSlot(slotIndex, channel, playlist, channels) {
+  if (slotIndex === 0) {
+    mvSlots[0].channel = channel;
+    mvSlots[0].playlist = playlist;
+    mvSlots[0].channels = channels;
+    if (mvLayout === 1) {
+      loadChannelIntoPlayer(channel, playlist, channels, { pushHistory: true });
+      return;
+    }
+    startPlayback(channel);
+    mvSyncingAudio = true;
+    if (DOM.video) DOM.video.muted = mvFocusedSlot !== 0;
+    mvSyncingAudio = false;
+    if (!mvSlots[mvFocusedSlot]?.channel || mvFocusedSlot === 0) {
+      setFocusedSlot(0);
+    } else {
+      syncMultiViewSlotUI();
+    }
+    return;
+  }
+  const slot = mvSlots[slotIndex];
+  if (!slot) return;
+  slot.channel = channel;
+  slot.playlist = playlist;
+  slot.channels = channels;
+  ensureSecondarySlotDom(slotIndex);
+  startSecondarySlotPlayback(slot);
+  if (!mvSlots[mvFocusedSlot]?.channel) {
+    setFocusedSlot(slotIndex);
+  } else {
+    syncMultiViewSlotUI();
+    if (mvFocusedSlot === slotIndex) syncFocusedMetadata(slotIndex);
+  }
+}
+// Clear a Multi-View slot or return to 1 Screen if it is the last active channel
+function clearSlot(slotIndex) {
+  const filled = mvSlots.slice(0, mvLayout).filter(s => s.channel);
+  if (filled.length <= 1) {
+    setMultiViewLayout(1);
+    return;
+  }
+  if (slotIndex === 0) {
+    stopPrimaryPlayback();
+    mvSlots[0].channel = null;
+    mvSlots[0].playlist = null;
+    mvSlots[0].channels = [];
+  } else {
+    stopSecondarySlotPlayback(mvSlots[slotIndex]);
+    mvSlots[slotIndex].channel = null;
+    mvSlots[slotIndex].playlist = null;
+    mvSlots[slotIndex].channels = [];
+  }
+  if (mvFocusedSlot === slotIndex) {
+    const nextFilled = mvSlots.slice(0, mvLayout).findIndex(s => s.channel);
+    if (nextFilled >= 0) setFocusedSlot(nextFilled);
+  } else {
+    syncMultiViewSlotUI();
+  }
+}
+// Promote any Multi-View slot to full 1-Screen playback
+function expandSlotToSingle(slotIndex) {
+  if (!mvSlots[slotIndex]?.channel) return;
+  mvFocusedSlot = slotIndex;
+  setMultiViewLayout(1);
+}
 // Switch active channel in-place without reloading the page
 function loadChannelIntoPlayer(channel, playlist, channels, { pushHistory = false } = {}) {
-  currentChannel = channel;
-  currentPlaylist = playlist;
-  currentPlaylistChannels = channels;
+  mvSlots[0].channel = channel;
+  mvSlots[0].playlist = playlist;
+  mvSlots[0].channels = channels;
+  mvFocusedSlot = 0;
   if (pushHistory && playlist?.slug) {
     const nextDepth = inPlayerNavDepth + 1;
     window.history.pushState(
@@ -184,35 +650,37 @@ function loadChannelIntoPlayer(channel, playlist, channels, { pushHistory = fals
     );
     inPlayerNavDepth = nextDepth;
   }
-  document.title = `${channel.name} | Open IPTV`;
-  syncFavoriteButton();
-  populateHeader(channel);
-  populateInfoPanel(channel);
-  updateSwitcherControls();
+  syncFocusedMetadata(0);
   startPlayback(channel);
-  resetEpgPanel();
-  fetchEpgData(channel.tvgId || channel.id);
+  syncMultiViewSlotUI();
   if (drawerOpen) renderDrawerVirtualWindow(true);
 }
-// Align the visible drawer with the currently playing playlist and scroll to active
+// Align the visible drawer with the target slot playlist and scroll to active
 function syncDrawerToCurrentPlaylist() {
   if (!drawerOpen) return;
-  if (drawerPlaylist?.id !== currentPlaylist?.id) {
-    drawerPlaylist = currentPlaylist;
-    drawerChannels = currentPlaylistChannels;
+  const targetSlot = mvLayout > 1 ? mvSlots[drawerTargetSlot] : mvSlots[0];
+  const targetPlaylist = targetSlot?.playlist || currentPlaylist;
+  const targetChannels = targetSlot?.channels?.length ? targetSlot.channels : currentPlaylistChannels;
+  if (drawerPlaylist?.id !== targetPlaylist?.id) {
+    drawerPlaylist = targetPlaylist;
+    drawerChannels = targetChannels;
     populateDrawerPlaylistSelect();
     refreshDrawerList(false);
   }
   scrollDrawerToActive();
 }
-// Step to the previous or next channel in the current playlist
+// Step to the previous or next channel for the active drawer target slot
 function stepChannel(delta) {
-  const total = currentPlaylistChannels.length;
-  if (total <= 1 || !currentChannel) return;
-  const idx = currentPlaylistChannels.findIndex(ch => ch.id === currentChannel.id);
+  const slotIdx = drawerOpen && mvLayout > 1 ? drawerTargetSlot : mvFocusedSlot;
+  const slot = mvSlots[slotIdx];
+  const list = slot?.channels?.length ? slot.channels : currentPlaylistChannels;
+  const ch = slot?.channel || currentChannel;
+  const pl = slot?.playlist || currentPlaylist;
+  if (list.length <= 1 || !ch) return;
+  const idx = list.findIndex(c => c.id === ch.id);
   if (idx === -1) return;
-  const nextCh = currentPlaylistChannels[(idx + delta + total) % total];
-  loadChannelIntoPlayer(nextCh, currentPlaylist, currentPlaylistChannels, { pushHistory: true });
+  const nextCh = list[(idx + delta + list.length) % list.length];
+  assignChannelToSlot(slotIdx, nextCh, pl, list);
   syncDrawerToCurrentPlaylist();
 }
 // Populate playlist header title or selector dropdown inside the drawer
@@ -260,7 +728,10 @@ function renderDrawerMessage(iconClass, text, isSpinner = false) {
 }
 // Build a single DOM row for the virtualized channel drawer
 function createDrawerRow(ch, index, favSet) {
-  const isActive = drawerPlaylist?.id === currentPlaylist?.id && ch.id === currentChannel?.id;
+  const targetSlot = mvLayout > 1 ? mvSlots[drawerTargetSlot] : mvSlots[0];
+  const activeChannel = targetSlot?.channel || null;
+  const activePlaylist = targetSlot?.playlist || null;
+  const isActive = drawerPlaylist?.id === activePlaylist?.id && ch.id === activeChannel?.id;
   const isFav = drawerPlaylist?.id ? favSet.has(makeFavoriteKey(drawerPlaylist.id, ch.id)) : false;
   const btn = document.createElement('button');
   btn.className = `drawer-channel-item${isActive ? ' active' : ''}`;
@@ -403,10 +874,13 @@ function refreshDrawerList(resetScroll = false) {
   if (resetScroll && DOM.drawerList) DOM.drawerList.scrollTop = 0;
   renderDrawerVirtualWindow(true);
 }
-// Scroll drawer list so the currently playing channel is centered
+// Scroll drawer list so the currently active channel for the target slot is centered
 function scrollDrawerToActive() {
-  if (!DOM.drawerList || drawerPlaylist?.id !== currentPlaylist?.id || !currentChannel) return;
-  const idx = drawerFiltered.findIndex(ch => ch.id === currentChannel.id);
+  const targetSlot = mvLayout > 1 ? mvSlots[drawerTargetSlot] : mvSlots[0];
+  const activeCh = targetSlot?.channel || currentChannel;
+  const activePl = targetSlot?.playlist || currentPlaylist;
+  if (!DOM.drawerList || drawerPlaylist?.id !== activePl?.id || !activeCh) return;
+  const idx = drawerFiltered.findIndex(ch => ch.id === activeCh.id);
   if (idx === -1) return;
   DOM.drawerList.scrollTop = Math.max(0, idx * DRAWER_ROW_H - (DOM.drawerList.clientHeight || 600) / 2 + DRAWER_ROW_H / 2);
   renderDrawerVirtualWindow(true);
@@ -441,13 +915,21 @@ async function switchDrawerPlaylist(playlistId) {
     renderDrawerMessage('fa-solid fa-circle-exclamation', 'Failed to load playlist.');
   }
 }
-// Open the slide-out channel switcher drawer
-function openDrawer() {
+// Open the slide-out channel switcher drawer for the specified slot
+function openDrawer(slotIndex = mvFocusedSlot) {
   if (!DOM.drawer || !DOM.drawerBackdrop) return;
   drawerOpen = true;
-  if (!drawerPlaylist || drawerPlaylist.id !== currentPlaylist?.id) {
-    drawerPlaylist = currentPlaylist;
-    drawerChannels = currentPlaylistChannels;
+  drawerTargetSlot = mvLayout > 1 ? slotIndex : 0;
+  const targetSlot = mvSlots[drawerTargetSlot];
+  const preferredPlaylist = targetSlot?.playlist || currentPlaylist;
+  const preferredChannels = targetSlot?.channels?.length ? targetSlot.channels : currentPlaylistChannels;
+  if (!drawerPlaylist || drawerPlaylist.id !== preferredPlaylist?.id) {
+    drawerPlaylist = preferredPlaylist;
+    drawerChannels = preferredChannels;
+  }
+  if (DOM.drawerTargetBanner && DOM.drawerTargetLabel) {
+    DOM.drawerTargetBanner.hidden = mvLayout <= 1;
+    DOM.drawerTargetLabel.textContent = `Selecting channel for Screen ${drawerTargetSlot + 1}`;
   }
   populateDrawerPlaylistSelect();
   DOM.drawerBackdrop.hidden = false;
@@ -482,11 +964,46 @@ function closeDrawer() {
     DOM.drawer.hidden = true;
   }, 220);
 }
-// Wire up switcher controls, drawer interactions, and browser history navigation
+// Wire up switcher controls, Multi-View, drawer interactions, and browser history navigation
 function bindSwitcherAndDrawer() {
   DOM.prevBtn?.addEventListener('click', () => stepChannel(-1));
   DOM.nextBtn?.addEventListener('click', () => stepChannel(1));
-  DOM.openDrawerBtn?.addEventListener('click', () => (drawerOpen ? closeDrawer() : openDrawer()));
+  DOM.openDrawerBtn?.addEventListener('click', () => (drawerOpen ? closeDrawer() : openDrawer(mvFocusedSlot)));
+  DOM.mvToggleBtn?.addEventListener('click', () => {
+    mvBarOpen = !mvBarOpen;
+    syncMultiViewToolbarUI();
+  });
+  DOM.mvToolbarHide?.addEventListener('click', () => {
+    mvBarOpen = false;
+    syncMultiViewToolbarUI();
+  });
+  DOM.mvToolbar?.addEventListener('click', e => {
+    const btn = e.target.closest('.mv-layout-btn');
+    if (!btn) return;
+    setMultiViewLayout(Number(btn.dataset.layout));
+  });
+  DOM.mvGrid?.addEventListener('click', e => {
+    const actionBtn = e.target.closest('[data-mv-action]');
+    if (actionBtn) {
+      const action = actionBtn.dataset.mvAction;
+      const slotIdx = Number(actionBtn.dataset.slot);
+      if (action === 'audio') setFocusedSlot(slotIdx, { toggleMuteIfSame: true });
+      else if (action === 'swap') openDrawer(slotIdx);
+      else if (action === 'expand') expandSlotToSingle(slotIdx);
+      else if (action === 'clear') clearSlot(slotIdx);
+      return;
+    }
+    if (mvLayout <= 1 || e.target.closest('button, a')) return;
+    const slotEl = e.target.closest('.mv-slot');
+    if (!slotEl) return;
+    const slotIdx = Number(slotEl.dataset.slot);
+    if (mvSlots[slotIdx]?.channel && slotIdx !== mvFocusedSlot) setFocusedSlot(slotIdx);
+  });
+  DOM.video?.addEventListener('volumechange', () => {
+    if (mvLayout <= 1 || mvSyncingAudio || !mvSlots[0].channel) return;
+    if (!DOM.video.muted && mvFocusedSlot !== 0) setFocusedSlot(0);
+    else if (mvFocusedSlot === 0) syncMultiViewSlotUI();
+  });
   DOM.drawerCloseBtn?.addEventListener('click', () => closeDrawer());
   DOM.drawerBackdrop?.addEventListener('click', () => closeDrawer());
   document.addEventListener('keydown', e => {
@@ -539,11 +1056,12 @@ function bindSwitcherAndDrawer() {
     const idx = Number(item.dataset.index);
     const ch = drawerFiltered[idx];
     if (!ch || !drawerPlaylist) return;
-    if (ch.id === currentChannel?.id && drawerPlaylist.id === currentPlaylist?.id) {
+    const targetSlot = mvSlots[drawerTargetSlot];
+    if (ch.id === targetSlot?.channel?.id && drawerPlaylist.id === targetSlot?.playlist?.id) {
       closeDrawer();
       return;
     }
-    loadChannelIntoPlayer(ch, drawerPlaylist, drawerChannels, { pushHistory: true });
+    assignChannelToSlot(drawerTargetSlot, ch, drawerPlaylist, drawerChannels);
     closeDrawer();
   });
   window.addEventListener('popstate', async e => {
@@ -556,6 +1074,13 @@ function bindSwitcherAndDrawer() {
       const chs = await getPlaylistChannels(playlist);
       const ch = findChannelBySlug(chs, route.channelSlug);
       if (ch) {
+        if (mvLayout > 1) {
+          for (let i = 1; i < mvSlots.length; i++) destroySecondarySlot(i);
+          mvLayout = 1;
+          if (DOM.mvGrid) DOM.mvGrid.className = 'mv-grid mv-layout-1';
+          DOM.mainContent?.classList.remove('is-multiview');
+          syncMultiViewToolbarUI();
+        }
         loadChannelIntoPlayer(ch, playlist, chs, { pushHistory: false });
         syncDrawerToCurrentPlaylist();
       }
@@ -579,7 +1104,7 @@ async function init() {
   }
   if (DOM.retryBtn) {
     DOM.retryBtn.addEventListener('click', () => {
-      if (currentChannel) startPlayback(currentChannel);
+      if (mvSlots[0].channel) startPlayback(mvSlots[0].channel);
     });
   }
   const route = parseWatchPath(window.location.pathname);
@@ -762,6 +1287,9 @@ function populateInfoPanel(ch) {
   // Badges
   if (DOM.infoBadges) {
     const badges = [];
+    if (mvLayout > 1) {
+      badges.push(`<span class="mv-slot-badge"><i class="fa-solid fa-volume-high fa-xs" aria-hidden="true"></i>Screen ${mvFocusedSlot + 1}</span>`);
+    }
     for (const cat of ch.categories) {
       if (cat) {
         badges.push(`<span class="badge badge-category">

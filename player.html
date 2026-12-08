@@ -54,6 +54,10 @@
     <button id="open-drawer-btn" class="theme-toggle player-channels-btn" type="button" aria-label="Toggle channel list" aria-pressed="false" aria-controls="channel-drawer" hidden>
       <i class="fa-solid fa-list-ul" aria-hidden="true"></i>
     </button>
+    <!-- Multi-View Toggle -->
+    <button id="mv-toggle-btn" class="theme-toggle player-mv-btn" type="button" aria-label="Toggle Multi-View bar" aria-pressed="false" aria-controls="mv-toolbar" title="Multi-View" hidden>
+      <i class="fa-solid fa-table-cells-large" aria-hidden="true"></i>
+    </button>
     <!-- Favorite Toggle -->
     <button id="player-fav-btn" class="theme-toggle player-fav-btn" type="button" aria-label="Add to favorites" aria-pressed="false" hidden>
       <i class="fa-regular fa-heart" aria-hidden="true"></i>
@@ -69,29 +73,81 @@
     <!-- Channel Info Panel -->
     <section class="player-info-panel" aria-label="Channel information">
       <div class="player-info-card">
-
-        <!-- Video Container -->
-        <div class="player-video-wrap" role="region" aria-label="Video player">
-          <video id="player-video" controls playsinline aria-label="Live stream player"></video>
-          <iframe id="player-iframe" class="player-iframe-hidden"
-            allowfullscreen allow="autoplay; encrypted-media"></iframe>
-          <!-- Loading overlay -->
-          <div id="video-loading" class="video-loading" role="status" aria-live="polite">
-            <div class="loading-spinner" aria-hidden="true"></div>
-            <span class="loading-label">Connecting to stream...</span>
+        <!-- Multi-View Toolbar -->
+        <div id="mv-toolbar" class="mv-toolbar" hidden>
+          <div class="mv-toolbar-label">
+            <i class="fa-solid fa-table-cells-large" aria-hidden="true"></i>
+            <span>Multi-View</span>
+            <span class="mv-toolbar-hint">Click any screen for audio</span>
           </div>
-          <!-- Error overlay -->
-          <div id="video-error" class="video-error" role="alert" aria-live="assertive">
-            <div class="video-error__icon">
-              <i class="fa-solid fa-circle-exclamation" aria-hidden="true"></i>
+          <div class="mv-toolbar-actions">
+            <div class="mv-layout-group" role="group" aria-label="Screen layout">
+              <button class="mv-layout-btn active" type="button" data-layout="1" aria-pressed="true" aria-label="1 screen" title="1 screen">
+                <svg class="mv-layout-icon" viewBox="0 0 18 13" aria-hidden="true"><rect x="1" y="1" width="16" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.8" /></svg>
+                <span>1</span>
+              </button>
+              <button class="mv-layout-btn" type="button" data-layout="2" aria-pressed="false" aria-label="2 screens" title="2 screens">
+                <svg class="mv-layout-icon" viewBox="0 0 18 13" aria-hidden="true"><rect x="1" y="1" width="7" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8" /><rect x="10" y="1" width="7" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8" /></svg>
+                <span>2</span>
+              </button>
+              <button class="mv-layout-btn" type="button" data-layout="4" aria-pressed="false" aria-label="4 screens" title="4 screens">
+                <svg class="mv-layout-icon" viewBox="0 0 18 13" aria-hidden="true"><rect x="1" y="1" width="7" height="4.5" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.7" /><rect x="10" y="1" width="7" height="4.5" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.7" /><rect x="1" y="7.5" width="7" height="4.5" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.7" /><rect x="10" y="7.5" width="7" height="4.5" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.7" /></svg>
+                <span>4</span>
+              </button>
             </div>
-            <div class="video-error__title">Stream Unavailable</div>
-            <p id="video-error-desc" class="video-error__desc">
-              The stream could not be loaded.
-            </p>
-            <button id="retry-btn" class="btn btn-primary" type="button">
-              <i class="fa-solid fa-rotate-right" aria-hidden="true"></i>
-              Retry
+            <button id="mv-toolbar-hide" class="drawer-icon-btn" type="button" aria-label="Hide Multi-View bar" title="Hide bar">
+              <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+            </button>
+          </div>
+        </div>
+        <!-- Video Grid Container -->
+        <div id="mv-grid" class="mv-grid mv-layout-1">
+          <!-- Primary Video Container (Slot 0) -->
+          <div id="mv-slot-0" class="player-video-wrap mv-slot" data-slot="0" role="region" aria-label="Video player">
+            <video id="player-video" controls playsinline aria-label="Live stream player"></video>
+            <iframe id="player-iframe" class="player-iframe-hidden"
+              allowfullscreen allow="autoplay; encrypted-media"></iframe>
+            <!-- Loading overlay -->
+            <div id="video-loading" class="video-loading" role="status" aria-live="polite">
+              <div class="loading-spinner" aria-hidden="true"></div>
+              <span class="loading-label">Connecting to stream...</span>
+            </div>
+            <!-- Error overlay -->
+            <div id="video-error" class="video-error" role="alert" aria-live="assertive">
+              <div class="video-error__icon">
+                <i class="fa-solid fa-circle-exclamation" aria-hidden="true"></i>
+              </div>
+              <div class="video-error__title">Stream Unavailable</div>
+              <p id="video-error-desc" class="video-error__desc">
+                The stream could not be loaded.
+              </p>
+              <button id="retry-btn" class="btn btn-primary" type="button">
+                <i class="fa-solid fa-rotate-right" aria-hidden="true"></i>
+                Retry
+              </button>
+            </div>
+            <!-- Multi-View Slot 0 Overlay Bar -->
+            <div id="mv-bar-0" class="mv-tile-bar" hidden>
+              <button class="mv-audio-pill" type="button" data-mv-action="audio" data-slot="0" title="Switch audio to Screen 1">
+                <i class="fa-solid fa-volume-high" aria-hidden="true"></i>
+                <span class="mv-tile-name"></span>
+              </button>
+              <div class="mv-tile-actions">
+                <button class="mv-tile-btn" type="button" data-mv-action="swap" data-slot="0" aria-label="Change channel" title="Change channel">
+                  <i class="fa-solid fa-list-ul" aria-hidden="true"></i>
+                </button>
+                <button class="mv-tile-btn" type="button" data-mv-action="expand" data-slot="0" aria-label="Expand to single view" title="Expand to single view">
+                  <i class="fa-solid fa-expand" aria-hidden="true"></i>
+                </button>
+                <button class="mv-tile-btn" type="button" data-mv-action="clear" data-slot="0" aria-label="Clear screen" title="Clear screen">
+                  <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                </button>
+              </div>
+            </div>
+            <!-- Multi-View Slot 0 Empty State -->
+            <button id="mv-empty-0" class="mv-empty-slot" type="button" data-mv-action="swap" data-slot="0" hidden>
+              <span class="mv-empty-icon"><i class="fa-solid fa-plus" aria-hidden="true"></i></span>
+              <span class="mv-empty-label">Add Channel · Screen 1</span>
             </button>
           </div>
         </div>
@@ -184,6 +240,10 @@
           <i class="fa-solid fa-xmark" aria-hidden="true"></i>
         </button>
       </div>
+    </div>
+    <div id="drawer-target-banner" class="drawer-target-banner" hidden>
+      <i class="fa-solid fa-table-cells-large" aria-hidden="true"></i>
+      <span id="drawer-target-label">Selecting for Screen 1</span>
     </div>
     <div class="drawer-controls">
       <div class="drawer-search-wrap">
