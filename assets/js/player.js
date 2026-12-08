@@ -12,6 +12,7 @@ const DOM = {
   errorOverlay: $('video-error'),
   errorDesc: $('video-error-desc'),
   retryBtn: $('retry-btn'),
+  backBtn: $('player-back-btn'),
   themeToggle: $('theme-toggle'),
   // Header
   headerLogo: $('header-channel-logo'),
@@ -33,9 +34,23 @@ window.addEventListener('message', event => {
   if (event.source !== window || !event.data) return;
   if (event.data.type === 'OPEN_IPTV_EXTENSION_READY') isExtensionReady = true;
 });
+// Handle Back button with fallback to home when opened in a new tab or external link
+function bindBackButton() {
+  if (!DOM.backBtn) return;
+  DOM.backBtn.addEventListener('click', e => {
+    try {
+      const sameOriginReferrer = document.referrer && new URL(document.referrer).origin === window.location.origin;
+      if (sameOriginReferrer && window.history.length > 1) {
+        e.preventDefault();
+        window.history.back();
+      }
+    } catch { /* fall back to default href="/" */ }
+  });
+}
 // Init
 async function init() {
   initTheme();
+  bindBackButton();
   DOM.themeToggle?.addEventListener('click', () => toggleTheme());
   const slugMatch = window.location.pathname.match(/\/watch\/(.+)/);
   if (!slugMatch) {
