@@ -3,7 +3,7 @@ import { initTheme, toggleTheme } from './theme.js';
 import { getInitials, escHtml, showToast, isSafeImageUrl } from './ui.js';
 import { formatCategory } from './channels.js';
 import { getPlaylists, fetchAndParseM3U } from './playlist.js';
-import { isFavorite, toggleFavorite } from './favorites.js';
+import { isFavorite, toggleFavorite, getFavorites, makeFavoriteKey } from './favorites.js';
 // DOM References
 const $ = id => document.getElementById(id);
 const DOM = {
@@ -18,6 +18,23 @@ const DOM = {
   themeToggle: $('theme-toggle'),
   // Header
   headerName: $('header-channel-name'),
+  openDrawerBtn: $('open-drawer-btn'),
+  // Drawer
+  prevBtn: $('prev-channel-btn'),
+  nextBtn: $('next-channel-btn'),
+  drawerBackdrop: $('channel-drawer-backdrop'),
+  drawer: $('channel-drawer'),
+  drawerTitle: $('drawer-playlist-title'),
+  drawerPlaylistWrap: $('drawer-playlist-wrap'),
+  drawerPlaylistSelect: $('drawer-playlist-select'),
+  drawerCloseBtn: $('drawer-close-btn'),
+  drawerSearch: $('drawer-search-input'),
+  drawerSearchClear: $('drawer-search-clear'),
+  drawerTabAll: $('drawer-tab-all'),
+  drawerTabFav: $('drawer-tab-fav'),
+  drawerAllCount: $('drawer-all-count'),
+  drawerFavCount: $('drawer-fav-count'),
+  drawerList: $('drawer-list'),
   // Info panel
   infoLogo: $('info-channel-logo'),
   infoInitials: $('info-channel-initials'),
@@ -27,12 +44,68 @@ const DOM = {
   copyUrlBtn: $('copy-url-btn'),
 };
 let currentChannel = null;
+let currentPlaylist = null;
+let currentPlaylistChannels = [];
+const playlistCache = new Map();
+let drawerPlaylist = null;
+let drawerChannels = [];
+let drawerFiltered = [];
+let drawerMode = 'all';
+let drawerQuery = '';
+let drawerOpen = false;
+let drawerRenderedRange = { start: -1, end: -1 };
+let drawerLoadSeq = 0;
+let inPlayerNavDepth = 0;
 let isExtensionReady = false;
+let epgRequestId = 0;
+let epgActiveListener = null;
+let epgActiveTimer = null;
+const DRAWER_ROW_H = 58;
+const DRAWER_OVERSCAN = 8;
 // Detect Companion Extension when content.js signals ready
 window.addEventListener('message', event => {
   if (event.source !== window || !event.data) return;
   if (event.data.type === 'OPEN_IPTV_EXTENSION_READY') isExtensionReady = true;
 });
+// Safely decode a URI path segment
+function safeDecode(str) {
+  try { return decodeURIComponent(str); } catch { return str; }
+}
+// Parse playlist key and channel slug from a /watch/ pathname
+function parseWatchPath(pathname) {
+  const slugMatch = pathname.match(/\/watch\/(.+)/);
+  if (!slugMatch) return null;
+  const fullSlug = slugMatch[1].replace(/\/+$/, '');
+  const parts = fullSlug.split('/');
+  if (parts.length === 2) {
+    return { isCustomRoute: true, playlistKey: safeDecode(parts[0]), channelSlug: safeDecode(parts[1]) };
+  }
+  return { isCustomRoute: false, playlistKey: '', channelSlug: safeDecode(fullSlug) };
+}
+// Resolve a playlist by slug, slugHistory, id, or name
+function findPlaylistByKey(playlistKey) {
+  const playlists = getPlaylists();
+  return (
+    playlists.find(p => p.slug === playlistKey) ||
+    playlists.find(p => Array.isArray(p.slugHistory) && p.slugHistory.includes(playlistKey)) ||
+    playlists.find(p => p.id === playlistKey) ||
+    playlists.find(p => (p.name || 'Unnamed Playlist') === playlistKey) ||
+    null
+  );
+}
+// Find a channel in a list by canonical slug with legacy fallback
+function findChannelBySlug(channels, channelSlug) {
+  const legacySlug = name => (name || 'unknown').replace(/[^a-z0-9\s]/gi, '').trim().replace(/\s+/g, '_').toLowerCase();
+  return channels.find(ch => ch.slug === channelSlug) || channels.find(ch => legacySlug(ch.name) === channelSlug) || null;
+}
+// Fetch and cache channels for a playlist in memory
+async function getPlaylistChannels(playlist) {
+  if (!playlist?.url) return [];
+  if (playlistCache.has(playlist.id)) return playlistCache.get(playlist.id);
+  const chs = await fetchAndParseM3U(playlist.url);
+  playlistCache.set(playlist.id, chs);
+  return chs;
+}
 // Update visual state of the player header favorite button
 function updateFavoriteButton(active) {
   if (!DOM.favBtn) return;
@@ -44,21 +117,32 @@ function updateFavoriteButton(active) {
   const icon = DOM.favBtn.querySelector('i');
   if (icon) icon.className = `${active ? 'fa-solid' : 'fa-regular'} fa-heart`;
 }
-// Wire up favorite button for the loaded channel
-function initFavoriteButton(playlistId, channelId) {
-  if (!DOM.favBtn || !playlistId || !channelId) return;
+// Sync favorite button visibility and active state for current channel
+function syncFavoriteButton() {
+  if (!DOM.favBtn) return;
+  if (!currentPlaylist?.id || !currentChannel?.id) {
+    DOM.favBtn.hidden = true;
+    return;
+  }
   DOM.favBtn.hidden = false;
-  updateFavoriteButton(isFavorite(playlistId, channelId));
+  updateFavoriteButton(isFavorite(currentPlaylist.id, currentChannel.id));
+}
+// Wire up favorite button click handler once
+function bindFavoriteButton() {
+  if (!DOM.favBtn) return;
   DOM.favBtn.addEventListener('click', () => {
-    const { active } = toggleFavorite(playlistId, channelId);
+    if (!currentPlaylist?.id || !currentChannel?.id) return;
+    const { active } = toggleFavorite(currentPlaylist.id, currentChannel.id);
     updateFavoriteButton(active);
     showToast(active ? 'Added to favorites' : 'Removed from favorites');
+    if (drawerOpen) refreshDrawerList(false);
   });
 }
-// Handle Back button with fallback to home when opened in a new tab or external link
+// Handle Back button with fallback to home when opened in a new tab or after in-player switches
 function bindBackButton() {
   if (!DOM.backBtn) return;
   DOM.backBtn.addEventListener('click', e => {
+    if (inPlayerNavDepth > 0) return;
     try {
       const sameOriginReferrer = document.referrer && new URL(document.referrer).origin === window.location.origin;
       if (sameOriginReferrer && window.history.length > 1) {
@@ -68,44 +152,450 @@ function bindBackButton() {
     } catch { /* fall back to default href="/" */ }
   });
 }
+// Update switcher trigger visibility and Prev/Next button tooltips
+function updateSwitcherControls() {
+  const total = currentPlaylistChannels.length;
+  const canShowDrawer = total > 1 || getPlaylists().length > 1;
+  if (DOM.openDrawerBtn) DOM.openDrawerBtn.hidden = !canShowDrawer;
+  const idx = currentPlaylistChannels.findIndex(ch => ch.id === currentChannel?.id);
+  const canStep = total > 1 && idx !== -1;
+  if (DOM.prevBtn) {
+    DOM.prevBtn.disabled = !canStep;
+    const prevCh = canStep ? currentPlaylistChannels[(idx - 1 + total) % total] : null;
+    DOM.prevBtn.title = prevCh ? `Previous: ${prevCh.name}` : 'Previous channel';
+  }
+  if (DOM.nextBtn) {
+    DOM.nextBtn.disabled = !canStep;
+    const nextCh = canStep ? currentPlaylistChannels[(idx + 1) % total] : null;
+    DOM.nextBtn.title = nextCh ? `Next: ${nextCh.name}` : 'Next channel';
+  }
+}
+// Switch active channel in-place without reloading the page
+function loadChannelIntoPlayer(channel, playlist, channels, { pushHistory = false } = {}) {
+  currentChannel = channel;
+  currentPlaylist = playlist;
+  currentPlaylistChannels = channels;
+  if (pushHistory && playlist?.slug) {
+    const nextDepth = inPlayerNavDepth + 1;
+    window.history.pushState(
+      { playlistSlug: playlist.slug, channelSlug: channel.slug, navDepth: nextDepth },
+      '',
+      `/watch/${encodeURIComponent(playlist.slug)}/${encodeURIComponent(channel.slug)}`
+    );
+    inPlayerNavDepth = nextDepth;
+  }
+  document.title = `${channel.name} | Open IPTV`;
+  syncFavoriteButton();
+  populateHeader(channel);
+  populateInfoPanel(channel);
+  updateSwitcherControls();
+  startPlayback(channel);
+  resetEpgPanel();
+  fetchEpgData(channel.tvgId || channel.id);
+  if (drawerOpen) renderDrawerVirtualWindow(true);
+}
+// Align the visible drawer with the currently playing playlist and scroll to active
+function syncDrawerToCurrentPlaylist() {
+  if (!drawerOpen) return;
+  if (drawerPlaylist?.id !== currentPlaylist?.id) {
+    drawerPlaylist = currentPlaylist;
+    drawerChannels = currentPlaylistChannels;
+    populateDrawerPlaylistSelect();
+    refreshDrawerList(false);
+  }
+  scrollDrawerToActive();
+}
+// Step to the previous or next channel in the current playlist
+function stepChannel(delta) {
+  const total = currentPlaylistChannels.length;
+  if (total <= 1 || !currentChannel) return;
+  const idx = currentPlaylistChannels.findIndex(ch => ch.id === currentChannel.id);
+  if (idx === -1) return;
+  const nextCh = currentPlaylistChannels[(idx + delta + total) % total];
+  loadChannelIntoPlayer(nextCh, currentPlaylist, currentPlaylistChannels, { pushHistory: true });
+  syncDrawerToCurrentPlaylist();
+}
+// Populate playlist header title or selector dropdown inside the drawer
+function populateDrawerPlaylistSelect() {
+  const playlists = getPlaylists();
+  if (playlists.length >= 2 && DOM.drawerPlaylistWrap && DOM.drawerPlaylistSelect) {
+    if (DOM.drawerTitle) DOM.drawerTitle.hidden = true;
+    DOM.drawerPlaylistWrap.hidden = false;
+    DOM.drawerPlaylistSelect.innerHTML = '';
+    for (const p of playlists) {
+      const o = document.createElement('option');
+      o.value = p.id;
+      o.textContent = p.name || 'Unnamed Playlist';
+      if (drawerPlaylist && p.id === drawerPlaylist.id) o.selected = true;
+      DOM.drawerPlaylistSelect.appendChild(o);
+    }
+  } else {
+    if (DOM.drawerPlaylistWrap) DOM.drawerPlaylistWrap.hidden = true;
+    if (DOM.drawerTitle) {
+      DOM.drawerTitle.hidden = false;
+      DOM.drawerTitle.textContent = drawerPlaylist?.name || 'Channels';
+    }
+  }
+}
+// Render a centered empty or loading state inside the drawer list
+function renderDrawerMessage(iconClass, text, isSpinner = false) {
+  if (!DOM.drawerList) return;
+  DOM.drawerList.innerHTML = '';
+  const box = document.createElement('div');
+  box.className = 'drawer-empty';
+  if (isSpinner) {
+    const spin = document.createElement('div');
+    spin.className = 'loading-spinner';
+    box.appendChild(spin);
+  } else if (iconClass) {
+    const icon = document.createElement('i');
+    icon.className = iconClass;
+    icon.setAttribute('aria-hidden', 'true');
+    box.appendChild(icon);
+  }
+  const msg = document.createElement('span');
+  msg.textContent = text;
+  box.appendChild(msg);
+  DOM.drawerList.appendChild(box);
+}
+// Build a single DOM row for the virtualized channel drawer
+function createDrawerRow(ch, index, favSet) {
+  const isActive = drawerPlaylist?.id === currentPlaylist?.id && ch.id === currentChannel?.id;
+  const isFav = drawerPlaylist?.id ? favSet.has(makeFavoriteKey(drawerPlaylist.id, ch.id)) : false;
+  const btn = document.createElement('button');
+  btn.className = `drawer-channel-item${isActive ? ' active' : ''}`;
+  btn.type = 'button';
+  btn.setAttribute('role', 'option');
+  btn.setAttribute('aria-selected', String(isActive));
+  btn.dataset.index = String(index);
+
+  const logoWrap = document.createElement('div');
+  logoWrap.className = 'drawer-item-logo-wrap';
+  const initials = getInitials(ch.name);
+  const initSpan = document.createElement('span');
+  initSpan.className = 'drawer-item-initials';
+  initSpan.textContent = initials;
+  if (isSafeImageUrl(ch.logo)) {
+    const img = document.createElement('img');
+    img.className = 'drawer-item-logo';
+    img.src = ch.logo.trim();
+    img.alt = '';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    initSpan.style.display = 'none';
+    img.onerror = () => {
+      img.style.display = 'none';
+      initSpan.style.display = 'flex';
+    };
+    logoWrap.appendChild(img);
+  }
+  logoWrap.appendChild(initSpan);
+
+  const info = document.createElement('div');
+  info.className = 'drawer-item-info';
+  const nameEl = document.createElement('span');
+  nameEl.className = 'drawer-item-name';
+  nameEl.textContent = ch.name || 'Unnamed Channel';
+  info.appendChild(nameEl);
+
+  const metaParts = [];
+  if (ch.categories?.[0]) metaParts.push(formatCategory(ch.categories[0]));
+  if (ch.country && ch.country.toUpperCase() !== 'XX') metaParts.push(ch.country.toUpperCase());
+  if (ch.tags?.[0]) metaParts.push(ch.tags[0].toUpperCase());
+  if (metaParts.length > 0) {
+    const metaEl = document.createElement('span');
+    metaEl.className = 'drawer-item-meta';
+    metaEl.textContent = metaParts.join(' · ');
+    info.appendChild(metaEl);
+  }
+
+  btn.appendChild(logoWrap);
+  btn.appendChild(info);
+
+  if (isFav || isActive) {
+    const status = document.createElement('div');
+    status.className = 'drawer-item-status';
+    if (isFav) {
+      const heart = document.createElement('i');
+      heart.className = 'fa-solid fa-heart drawer-item-fav';
+      heart.setAttribute('aria-hidden', 'true');
+      status.appendChild(heart);
+    }
+    if (isActive) {
+      const live = document.createElement('span');
+      live.className = 'drawer-item-live';
+      live.title = 'Now playing';
+      status.appendChild(live);
+    }
+    btn.appendChild(status);
+  }
+  return btn;
+}
+// Render only the visible slice of drawer channels for smooth scrolling
+function renderDrawerVirtualWindow(force = false) {
+  const listEl = DOM.drawerList;
+  if (!listEl) return;
+  if (drawerFiltered.length === 0) {
+    if (drawerQuery.trim()) {
+      renderDrawerMessage('fa-solid fa-magnifying-glass', 'No matching channels found.');
+    } else if (drawerMode === 'fav') {
+      renderDrawerMessage('fa-regular fa-heart', 'No favorite channels in this playlist.');
+    } else {
+      renderDrawerMessage('fa-solid fa-tv', 'No channels available in this playlist.');
+    }
+    return;
+  }
+
+  let spacer = listEl.querySelector('.drawer-list-spacer');
+  let windowEl = listEl.querySelector('.drawer-list-window');
+  if (!spacer || !windowEl) {
+    listEl.innerHTML = '';
+    spacer = document.createElement('div');
+    spacer.className = 'drawer-list-spacer';
+    windowEl = document.createElement('div');
+    windowEl.className = 'drawer-list-window';
+    spacer.appendChild(windowEl);
+    listEl.appendChild(spacer);
+  }
+
+  spacer.style.height = `${drawerFiltered.length * DRAWER_ROW_H}px`;
+  const viewH = listEl.clientHeight || 600;
+  const scrollTop = listEl.scrollTop;
+  const start = Math.max(0, Math.floor(scrollTop / DRAWER_ROW_H) - DRAWER_OVERSCAN);
+  const end = Math.min(drawerFiltered.length, Math.ceil((scrollTop + viewH) / DRAWER_ROW_H) + DRAWER_OVERSCAN);
+  if (!force && start === drawerRenderedRange.start && end === drawerRenderedRange.end) return;
+
+  drawerRenderedRange = { start, end };
+  windowEl.style.transform = `translateY(${start * DRAWER_ROW_H}px)`;
+  const favSet = getFavorites();
+  const frag = document.createDocumentFragment();
+  for (let i = start; i < end; i++) {
+    frag.appendChild(createDrawerRow(drawerFiltered[i], i, favSet));
+  }
+  windowEl.replaceChildren(frag);
+}
+// Recompute drawer tabs, search filtering, and visible rows
+function refreshDrawerList(resetScroll = false) {
+  const favSet = getFavorites();
+  const favChannels = drawerPlaylist?.id
+    ? drawerChannels.filter(ch => favSet.has(makeFavoriteKey(drawerPlaylist.id, ch.id)))
+    : [];
+  if (DOM.drawerAllCount) DOM.drawerAllCount.textContent = drawerChannels.length.toLocaleString();
+  if (DOM.drawerFavCount) DOM.drawerFavCount.textContent = favChannels.length.toLocaleString();
+  if (DOM.drawerTabAll) {
+    DOM.drawerTabAll.classList.toggle('active', drawerMode === 'all');
+    DOM.drawerTabAll.setAttribute('aria-selected', String(drawerMode === 'all'));
+  }
+  if (DOM.drawerTabFav) {
+    DOM.drawerTabFav.classList.toggle('active', drawerMode === 'fav');
+    DOM.drawerTabFav.setAttribute('aria-selected', String(drawerMode === 'fav'));
+  }
+  const base = drawerMode === 'fav' ? favChannels : drawerChannels;
+  const q = drawerQuery.trim().toLowerCase();
+  drawerFiltered = q
+    ? base.filter(ch =>
+      (ch.searchName && ch.searchName.includes(q)) ||
+      (ch.country && ch.country.toLowerCase().includes(q)) ||
+      ch.categories.some(c => c.includes(q))
+    )
+    : base;
+  drawerRenderedRange = { start: -1, end: -1 };
+  if (resetScroll && DOM.drawerList) DOM.drawerList.scrollTop = 0;
+  renderDrawerVirtualWindow(true);
+}
+// Scroll drawer list so the currently playing channel is centered
+function scrollDrawerToActive() {
+  if (!DOM.drawerList || drawerPlaylist?.id !== currentPlaylist?.id || !currentChannel) return;
+  const idx = drawerFiltered.findIndex(ch => ch.id === currentChannel.id);
+  if (idx === -1) return;
+  DOM.drawerList.scrollTop = Math.max(0, idx * DRAWER_ROW_H - (DOM.drawerList.clientHeight || 600) / 2 + DRAWER_ROW_H / 2);
+  renderDrawerVirtualWindow(true);
+}
+// Switch which playlist is displayed inside the channel drawer
+async function switchDrawerPlaylist(playlistId) {
+  const target = getPlaylists().find(p => p.id === playlistId);
+  if (!target) return;
+  const seq = ++drawerLoadSeq;
+  drawerPlaylist = target;
+  if (playlistCache.has(target.id)) {
+    drawerChannels = playlistCache.get(target.id);
+    refreshDrawerList(true);
+    scrollDrawerToActive();
+    return;
+  }
+  if (DOM.drawerAllCount) DOM.drawerAllCount.textContent = '...';
+  if (DOM.drawerFavCount) DOM.drawerFavCount.textContent = '...';
+  renderDrawerMessage(null, 'Loading playlist...', true);
+  try {
+    const chs = await getPlaylistChannels(target);
+    if (seq !== drawerLoadSeq) return;
+    drawerChannels = chs;
+    refreshDrawerList(true);
+    scrollDrawerToActive();
+  } catch {
+    if (seq !== drawerLoadSeq) return;
+    drawerChannels = [];
+    drawerFiltered = [];
+    if (DOM.drawerAllCount) DOM.drawerAllCount.textContent = '0';
+    if (DOM.drawerFavCount) DOM.drawerFavCount.textContent = '0';
+    renderDrawerMessage('fa-solid fa-circle-exclamation', 'Failed to load playlist.');
+  }
+}
+// Open the slide-out channel switcher drawer
+function openDrawer() {
+  if (!DOM.drawer || !DOM.drawerBackdrop) return;
+  drawerOpen = true;
+  if (!drawerPlaylist || drawerPlaylist.id !== currentPlaylist?.id) {
+    drawerPlaylist = currentPlaylist;
+    drawerChannels = currentPlaylistChannels;
+  }
+  populateDrawerPlaylistSelect();
+  DOM.drawerBackdrop.hidden = false;
+  DOM.drawer.hidden = false;
+  if (DOM.openDrawerBtn) {
+    DOM.openDrawerBtn.classList.add('active');
+    DOM.openDrawerBtn.setAttribute('aria-pressed', 'true');
+    DOM.openDrawerBtn.title = 'Close channel list';
+  }
+  refreshDrawerList(false);
+  requestAnimationFrame(() => {
+    if (!drawerOpen) return;
+    DOM.drawerBackdrop.classList.add('open');
+    DOM.drawer.classList.add('open');
+    scrollDrawerToActive();
+  });
+}
+// Close the slide-out channel switcher drawer
+function closeDrawer() {
+  if (!drawerOpen || !DOM.drawer || !DOM.drawerBackdrop) return;
+  drawerOpen = false;
+  DOM.drawerBackdrop.classList.remove('open');
+  DOM.drawer.classList.remove('open');
+  if (DOM.openDrawerBtn) {
+    DOM.openDrawerBtn.classList.remove('active');
+    DOM.openDrawerBtn.setAttribute('aria-pressed', 'false');
+    DOM.openDrawerBtn.title = 'Open channel list';
+  }
+  setTimeout(() => {
+    if (drawerOpen) return;
+    DOM.drawerBackdrop.hidden = true;
+    DOM.drawer.hidden = true;
+  }, 220);
+}
+// Wire up switcher controls, drawer interactions, and browser history navigation
+function bindSwitcherAndDrawer() {
+  DOM.prevBtn?.addEventListener('click', () => stepChannel(-1));
+  DOM.nextBtn?.addEventListener('click', () => stepChannel(1));
+  DOM.openDrawerBtn?.addEventListener('click', () => (drawerOpen ? closeDrawer() : openDrawer()));
+  DOM.drawerCloseBtn?.addEventListener('click', () => closeDrawer());
+  DOM.drawerBackdrop?.addEventListener('click', () => closeDrawer());
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && drawerOpen) closeDrawer();
+  });
+  DOM.drawerPlaylistSelect?.addEventListener('change', e => switchDrawerPlaylist(e.target.value));
+  DOM.drawerTabAll?.addEventListener('click', () => {
+    if (drawerMode === 'all') return;
+    drawerMode = 'all';
+    refreshDrawerList(true);
+    scrollDrawerToActive();
+  });
+  DOM.drawerTabFav?.addEventListener('click', () => {
+    if (drawerMode === 'fav') return;
+    drawerMode = 'fav';
+    refreshDrawerList(true);
+    scrollDrawerToActive();
+  });
+  let searchTimer;
+  DOM.drawerSearch?.addEventListener('input', e => {
+    const val = e.target.value;
+    if (DOM.drawerSearchClear) DOM.drawerSearchClear.hidden = val.length === 0;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      drawerQuery = val;
+      refreshDrawerList(true);
+    }, 120);
+  });
+  DOM.drawerSearchClear?.addEventListener('click', () => {
+    if (DOM.drawerSearch) {
+      DOM.drawerSearch.value = '';
+      DOM.drawerSearch.focus();
+    }
+    if (DOM.drawerSearchClear) DOM.drawerSearchClear.hidden = true;
+    drawerQuery = '';
+    refreshDrawerList(true);
+    scrollDrawerToActive();
+  });
+  let scrollRaf = 0;
+  DOM.drawerList?.addEventListener('scroll', () => {
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      renderDrawerVirtualWindow(false);
+    });
+  }, { passive: true });
+  DOM.drawerList?.addEventListener('click', e => {
+    const item = e.target.closest('.drawer-channel-item');
+    if (!item) return;
+    const idx = Number(item.dataset.index);
+    const ch = drawerFiltered[idx];
+    if (!ch || !drawerPlaylist) return;
+    if (ch.id === currentChannel?.id && drawerPlaylist.id === currentPlaylist?.id) {
+      closeDrawer();
+      return;
+    }
+    loadChannelIntoPlayer(ch, drawerPlaylist, drawerChannels, { pushHistory: true });
+    closeDrawer();
+  });
+  window.addEventListener('popstate', async e => {
+    inPlayerNavDepth = Number(e.state?.navDepth) || 0;
+    const route = parseWatchPath(window.location.pathname);
+    if (!route || !route.isCustomRoute) return;
+    const playlist = findPlaylistByKey(route.playlistKey);
+    if (!playlist) return;
+    try {
+      const chs = await getPlaylistChannels(playlist);
+      const ch = findChannelBySlug(chs, route.channelSlug);
+      if (ch) {
+        loadChannelIntoPlayer(ch, playlist, chs, { pushHistory: false });
+        syncDrawerToCurrentPlaylist();
+      }
+    } catch { /* ignore */ }
+  });
+}
 // Init
 async function init() {
   initTheme();
   bindBackButton();
+  bindFavoriteButton();
+  bindSwitcherAndDrawer();
   DOM.themeToggle?.addEventListener('click', () => toggleTheme());
-  const slugMatch = window.location.pathname.match(/\/watch\/(.+)/);
-  if (!slugMatch) {
+  if (DOM.copyUrlBtn) {
+    DOM.copyUrlBtn.addEventListener('click', () => {
+      if (!DOM.infoStreamUrl.textContent) return;
+      navigator.clipboard.writeText(DOM.infoStreamUrl.textContent)
+        .then(() => showToast('URL Copied!'))
+        .catch(() => showToast('Failed to copy', 'error'));
+    });
+  }
+  if (DOM.retryBtn) {
+    DOM.retryBtn.addEventListener('click', () => {
+      if (currentChannel) startPlayback(currentChannel);
+    });
+  }
+  const route = parseWatchPath(window.location.pathname);
+  if (!route) {
     window.location.replace('/');
     return;
   }
-  const fullSlug = slugMatch[1].replace(/\/+$/, '');
-  const safeDecode = str => {
-    try { return decodeURIComponent(str); } catch { return str; }
-  };
-
-  // Check if it's a custom playlist route
-  let isCustomRoute = false;
-  let playlistKey = '';
-  let channelSlug = safeDecode(fullSlug);
-  const parts = fullSlug.split('/');
-  if (parts.length === 2) {
-    isCustomRoute = true;
-    playlistKey = safeDecode(parts[0]);
-    channelSlug = safeDecode(parts[1]);
-  }
+  const { isCustomRoute, playlistKey, channelSlug } = route;
   showLoading();
   try {
     let allChannels = [];
     let resolvedPlaylist = null;
     if (isCustomRoute) {
-      const playlists = getPlaylists();
-      resolvedPlaylist =
-        playlists.find(p => p.slug === playlistKey) ||
-        playlists.find(p => Array.isArray(p.slugHistory) && p.slugHistory.includes(playlistKey)) ||
-        playlists.find(p => p.id === playlistKey) ||
-        playlists.find(p => (p.name || 'Unnamed Playlist') === playlistKey);
+      resolvedPlaylist = findPlaylistByKey(playlistKey);
       if (resolvedPlaylist && resolvedPlaylist.url) {
-        allChannels = await fetchAndParseM3U(resolvedPlaylist.url).catch(() => []);
+        allChannels = await getPlaylistChannels(resolvedPlaylist).catch(() => []);
       } else {
         const msg = playlistKey.startsWith('playlist-')
           ? 'Playlist not found.<br><br>This playlist may have been deleted.'
@@ -115,10 +605,7 @@ async function init() {
       }
     }
     // Find the matching channel by slug (with fallback for legacy slugs)
-    const legacySlug = name => (name || 'unknown').replace(/[^a-z0-9\s]/gi, '').trim().replace(/\s+/g, '_').toLowerCase();
-    const channel =
-      allChannels.find(ch => ch.slug === channelSlug) ||
-      allChannels.find(ch => legacySlug(ch.name) === channelSlug);
+    const channel = findChannelBySlug(allChannels, channelSlug);
     if (!channel) {
       showPlayerError(`Channel not found for slug: ${escHtml(channelSlug)}`, false);
       return;
@@ -127,57 +614,45 @@ async function init() {
     if (isCustomRoute && resolvedPlaylist?.slug && (resolvedPlaylist.slug !== playlistKey || channel.slug !== channelSlug)) {
       window.history.replaceState(null, '', `/watch/${encodeURIComponent(resolvedPlaylist.slug)}/${encodeURIComponent(channel.slug)}`);
     }
-    currentChannel = channel;
-    // Enable favorite button for this channel
-    if (resolvedPlaylist?.id) initFavoriteButton(resolvedPlaylist.id, channel.id);
-    // Update page title
-    document.title = `${channel.name} | Open IPTV`;
-    // Populate UI
-    populateHeader(channel);
-    populateInfoPanel(channel);
-    // Start playback
-    startPlayback(channel);
-    // Fetch EPG data
-    fetchEpgData(channel.tvgId || channel.id);
-    // Listeners
-    if (DOM.copyUrlBtn) {
-      DOM.copyUrlBtn.addEventListener('click', () => {
-        if (!DOM.infoStreamUrl.textContent) return;
-        navigator.clipboard.writeText(DOM.infoStreamUrl.textContent)
-          .then(() => showToast('URL Copied!'))
-          .catch(() => showToast('Failed to copy', 'error'));
-      });
-    }
+    loadChannelIntoPlayer(channel, resolvedPlaylist, allChannels, { pushHistory: false });
   } catch (err) {
     showPlayerError('Failed to load channel data.', false);
   }
-
-  if (DOM.retryBtn) {
-    DOM.retryBtn.addEventListener('click', () => {
-      if (currentChannel) startPlayback(currentChannel);
-    });
-  }
 }
+// Hide EPG panel and cancel any pending EPG listener when switching channels
+function resetEpgPanel() {
+  epgRequestId++;
+  if (epgActiveListener) {
+    window.removeEventListener('message', epgActiveListener);
+    epgActiveListener = null;
+  }
+  if (epgActiveTimer) {
+    clearTimeout(epgActiveTimer);
+    epgActiveTimer = null;
+  }
+  const epgPanel = document.getElementById('epg-panel');
+  if (epgPanel) epgPanel.style.display = 'none';
+}
+// Request EPG data for the current channel from the Companion extension
 function fetchEpgData(tvgId) {
   if (!tvgId) return;
-
-  // Set up one-time listener
-  const listener = (event) => {
+  const reqId = ++epgRequestId;
+  const listener = event => {
     if (event.source !== window || !event.data) return;
     if (event.data.type === 'OPEN_IPTV_EPG_RESPONSE' && event.data.tvgId === tvgId) {
       window.removeEventListener('message', listener);
+      if (epgActiveListener === listener) epgActiveListener = null;
+      if (reqId !== epgRequestId) return;
       renderEpg(event.data.response);
     }
   };
-
+  epgActiveListener = listener;
   window.addEventListener('message', listener);
-
-  // Send request
   window.postMessage({ type: 'OPEN_IPTV_GET_EPG', tvgId }, '*');
-
-  // Timeout in case extension isn't installed
-  setTimeout(() => {
+  epgActiveTimer = setTimeout(() => {
     window.removeEventListener('message', listener);
+    if (epgActiveListener === listener) epgActiveListener = null;
+    epgActiveTimer = null;
   }, 2000);
 }
 function renderEpg(res) {
@@ -257,7 +732,16 @@ function populateInfoPanel(ch) {
     DOM.infoName.style.justifyContent = 'space-between';
     DOM.infoName.title = ch.name || 'Unnamed Channel';
   }
-  // Logo
+  // Logo (reset prior error/hidden state before switching channels)
+  if (DOM.infoLogo) {
+    DOM.infoLogo.classList.remove('errored');
+    DOM.infoLogo.style.display = '';
+    DOM.infoLogo.onerror = null;
+  }
+  if (DOM.infoInitials) {
+    DOM.infoInitials.style.display = 'none';
+    DOM.infoInitials.textContent = initials;
+  }
   if (isSafeImageUrl(ch.logo) && DOM.infoLogo) {
     DOM.infoLogo.src = ch.logo.trim();
     DOM.infoLogo.alt = `${ch.name} logo`;
@@ -320,7 +804,8 @@ function startPlayback(channel) {
   if (!video) return;
   diagnoseRunId++;
   showLoading();
-  // Destroy any existing HLS instance or Safari listeners
+  // Stop current media and destroy any existing HLS instance or Safari listeners
+  video.pause();
   if (hlsInstance) {
     hlsInstance.destroy();
     hlsInstance = null;
@@ -328,6 +813,10 @@ function startPlayback(channel) {
   if (safariAbortController) {
     safariAbortController.abort();
     safariAbortController = null;
+  }
+  if (iframe) {
+    iframe.style.display = 'none';
+    iframe.src = '';
   }
   let url = channel.url;
 
@@ -394,10 +883,6 @@ function startPlayback(channel) {
     return;
   }
   // Fallback to video player
-  if (iframe) {
-    iframe.style.display = 'none';
-    iframe.src = '';
-  }
   video.style.display = 'block';
   // HLS.js supported
   if (window.Hls && Hls.isSupported()) {
