@@ -1,6 +1,6 @@
 // player.js — Dedicated player page logic
 import { initTheme, toggleTheme } from './theme.js';
-import { getInitials, escHtml, showToast } from './ui.js';
+import { getInitials, escHtml, showToast, isSafeImageUrl } from './ui.js';
 import { formatCategory, loadChannels } from './channels.js';
 import { getPlaylists, fetchAndParseM3U } from './playlist.js';
 // DOM References
@@ -240,8 +240,8 @@ function populateInfoPanel(ch) {
     DOM.infoName.title = ch.name || 'Unnamed Channel';
   }
   // Logo
-  if (ch.logo && DOM.infoLogo) {
-    DOM.infoLogo.src = ch.logo;
+  if (isSafeImageUrl(ch.logo) && DOM.infoLogo) {
+    DOM.infoLogo.src = ch.logo.trim();
     DOM.infoLogo.alt = `${ch.name} logo`;
     DOM.infoLogo.onerror = function () {
       this.classList.add('errored');
@@ -368,7 +368,9 @@ function startPlayback(channel) {
     } else {
       // Handle-based (@username) or custom (/c/name) links cannot be embedded directly
       if (iframe) iframe.style.display = 'none';
-      const extLink = `<br><br><a href="${escHtml(url)}" target="_blank" class="btn btn-primary" style="display:inline-flex; align-items:center; gap:8px; text-decoration:none;"><i class="fa-brands fa-youtube"></i> Watch on YouTube</a>`;
+      const extLink = /^https?:\/\//i.test(url)
+        ? `<br><br><a href="${escHtml(url)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="display:inline-flex; align-items:center; gap:8px; text-decoration:none;"><i class="fa-brands fa-youtube"></i> Watch on YouTube</a>`
+        : '';
       showPlayerError(`This YouTube Live stream cannot be embedded directly.${extLink}`, false);
     }
     return;

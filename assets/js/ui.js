@@ -1,8 +1,13 @@
 // ui.js — DOM rendering helpers
 import { formatCategory } from './channels.js';
+// Return flag icon markup for a valid ISO 2-letter country code
 function getCountryFlag(countryCode) {
-  if (!countryCode || countryCode.length !== 2) return '<i class="fa-solid fa-globe"></i>';
+  if (!countryCode || !/^[a-z]{2}$/i.test(countryCode)) return '<i class="fa-solid fa-globe"></i>';
   return `<span class="fi fi-${countryCode.toLowerCase()}"></span>`;
+}
+// Allow only http/https image URLs for channel logos
+function isSafeImageUrl(url) {
+  return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
 }
 // Channel Grid
 
@@ -33,12 +38,13 @@ function createChannelCard(ch, customPlaylistName) {
   card.setAttribute('aria-label', `Watch ${ch.name}`);
   const initials = getInitials(ch.name);
   const categoryLabel = ch.categories[0] ? formatCategory(ch.categories[0]) : '';
+  const safeLogo = isSafeImageUrl(ch.logo) ? ch.logo.trim() : '';
   card.innerHTML = `
     <div class="channel-card__logo-wrap">
-      ${ch.logo
+      ${safeLogo
       ? `<img
             class="channel-card__logo"
-            src="${escHtml(ch.logo)}"
+            src="${escHtml(safeLogo)}"
             alt="${escHtml(ch.name)} logo"
             loading="lazy"
             onerror="this.classList.add('errored')"
@@ -110,7 +116,7 @@ function renderFilterUI(modeContainer, sublistContainer, countries, categories, 
       if (c.id === 'XX') {
         chip.innerHTML = `Undefined <span class="chip-count">${c.count}</span>`;
       } else {
-        chip.innerHTML = `${getCountryFlag(c.id)} ${c.id.toUpperCase()} <span class="chip-count">${c.count}</span>`;
+        chip.innerHTML = `${getCountryFlag(c.id)} ${escHtml(c.id.toUpperCase())} <span class="chip-count">${c.count}</span>`;
       }
       chip.onclick = () => onFilterSelect('country', c.id);
       frag.appendChild(chip);
@@ -206,7 +212,7 @@ function renderFilterUI(modeContainer, sublistContainer, countries, categories, 
           const isSelected = state.secondaryFilters.country.includes(c.id);
           btn.className = `filter-chip ${isSelected ? 'active' : ''}`;
           btn.type = 'button';
-          const label = c.id === 'XX' ? 'Undefined' : `${getCountryFlag(c.id)} ${c.id.toUpperCase()}`;
+          const label = c.id === 'XX' ? 'Undefined' : `${getCountryFlag(c.id)} ${escHtml(c.id.toUpperCase())}`;
           btn.innerHTML = `${label} <span class="chip-count">${c.count}</span>`;
           btn.onclick = () => onFilterSelect('toggle_secondary', c.id);
           df.appendChild(btn);
@@ -341,7 +347,9 @@ function updateStatsBar(statsEl, { total, showing, page, perPage, filterMode, ca
   const createChip = (text, onClear) => {
     const chip = document.createElement('span');
     chip.className = 'stats-search-chip';
-    chip.innerHTML = `<strong>${text}</strong>`;
+    const labelEl = document.createElement('strong');
+    labelEl.textContent = text;
+    chip.appendChild(labelEl);
     if (onClear) {
       const clearBtn = document.createElement('button');
       clearBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
@@ -354,14 +362,14 @@ function updateStatsBar(statsEl, { total, showing, page, perPage, filterMode, ca
   };
   // Primary filter
   if (country !== 'all') {
-    const t = document.createElement('span'); t.innerHTML = ' in '; statsEl.appendChild(t);
+    const t = document.createElement('span'); t.textContent = ' in '; statsEl.appendChild(t);
     const arr = Array.isArray(country) ? country : [country];
     arr.forEach(c => statsEl.appendChild(createChip(c.toUpperCase(), () => onClearCountry(c))));
   }
   // Secondary filters
   const hasSec = secondaryFilters && (secondaryFilters.country.length > 0 || secondaryFilters.category.length > 0 || secondaryFilters.quality.length > 0);
   if (hasSec) {
-    const t = document.createElement('span'); t.innerHTML = ' with '; statsEl.appendChild(t);
+    const t = document.createElement('span'); t.textContent = ' with '; statsEl.appendChild(t);
     
     secondaryFilters.country.forEach(sf => {
       statsEl.appendChild(createChip(sf.toUpperCase(), () => onClearSecondary(sf)));
@@ -375,8 +383,8 @@ function updateStatsBar(statsEl, { total, showing, page, perPage, filterMode, ca
   }
   // Search filter
   if (search) {
-    const t = document.createElement('span'); t.innerHTML = ' matching '; statsEl.appendChild(t);
-    statsEl.appendChild(createChip(escHtml(search), onClearSearch));
+    const t = document.createElement('span'); t.textContent = ' matching '; statsEl.appendChild(t);
+    statsEl.appendChild(createChip(search, onClearSearch));
   }
 }
 // Skeleton Loaders
@@ -486,4 +494,5 @@ export {
   showToast,
   getInitials,
   escHtml,
+  isSafeImageUrl,
 };

@@ -10,6 +10,7 @@ import {
   showSkeletons,
   showErrorState,
   showToast,
+  escHtml,
 } from './ui.js';
 // App State
 const state = {
@@ -615,18 +616,19 @@ function refreshPlaylistModal() {
         item.className = 'saved-playlist-chip';
         item.style.marginBottom = '10px';
 
-        const safeName = p.name ? p.name.replace(/</g, '&lt;').replace(/>/g, '&gt;') : 'Unnamed Playlist';
-        const safeUrl = p.url ? p.url.replace(/</g, '&lt;').replace(/>/g, '&gt;') : '';
+        const safeName = escHtml(p.name || 'Unnamed Playlist');
+        const safeUrl = escHtml(p.url || '');
+        const safeId = escHtml(p.id || '');
 
         item.innerHTML = `
           <div style="display:flex; flex-direction:column; flex:1; overflow:hidden;">
             <div style="font-weight:800; color:var(--text); font-size:0.9rem; margin-bottom:2px;">${safeName}</div>
             <div class="chip-url" style="color:var(--text-muted); font-weight:normal;" title="${safeUrl}">${safeUrl}</div>
           </div>
-          <button class="chip-remove playlist-action-btn edit" data-id="${p.id}" title="Edit" aria-label="Edit playlist">
+          <button class="chip-remove playlist-action-btn edit" data-id="${safeId}" title="Edit" aria-label="Edit playlist">
             <i class="fa-solid fa-pen" aria-hidden="true"></i>
           </button>
-          <button class="chip-remove playlist-action-btn delete" data-id="${p.id}" title="Delete" aria-label="Remove playlist">
+          <button class="chip-remove playlist-action-btn delete" data-id="${safeId}" title="Delete" aria-label="Remove playlist">
             <i class="fa-solid fa-trash" aria-hidden="true"></i>
           </button>
         `;
