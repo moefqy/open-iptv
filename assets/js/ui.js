@@ -1,5 +1,6 @@
 // ui.js — DOM rendering helpers
 import { formatCategory } from './channels.js';
+import { makeFavoriteKey } from './favorites.js';
 // Return flag icon markup for a valid ISO 2-letter country code
 function getCountryFlag(countryCode) {
   if (!countryCode || !/^[a-z]{2}$/i.test(countryCode)) return '<i class="fa-solid fa-globe"></i>';
@@ -11,21 +12,23 @@ function isSafeImageUrl(url) {
 }
 // Channel Grid
 
-function renderChannelGrid(grid, channels, customPlaylistName, hasPlaylists = true) {
+// Render the channel card grid or an empty state
+function renderChannelGrid(grid, channels, customPlaylistName, hasPlaylists = true, options = {}) {
   if (!grid) return;
   grid.innerHTML = '';
   if (!channels || channels.length === 0) {
-    grid.appendChild(createEmptyState(hasPlaylists));
+    grid.appendChild(createEmptyState(hasPlaylists, options));
     return;
   }
   const fragment = document.createDocumentFragment();
   for (const ch of channels) {
-    fragment.appendChild(createChannelCard(ch, customPlaylistName));
+    fragment.appendChild(createChannelCard(ch, customPlaylistName, options));
   }
   grid.appendChild(fragment);
 }
 // Create a single channel card element.
-function createChannelCard(ch, customPlaylistName) {
+function createChannelCard(ch, customPlaylistName, options = {}) {
+  const { favorites, onToggleFavorite, showPlaylistLabel = false } = options;
   const card = document.createElement('a');
   card.className = 'channel-card';
   if (ch.isCustom) {
@@ -39,8 +42,22 @@ function createChannelCard(ch, customPlaylistName) {
   const initials = getInitials(ch.name);
   const categoryLabel = ch.categories[0] ? formatCategory(ch.categories[0]) : '';
   const safeLogo = isSafeImageUrl(ch.logo) ? ch.logo.trim() : '';
+  const isFav = Boolean(favorites && ch.playlistId && favorites.has(makeFavoriteKey(ch.playlistId, ch.id)));
+  const playlistLabel = showPlaylistLabel && ch.playlistName ? ch.playlistName : '';
   card.innerHTML = `
     <div class="channel-card__logo-wrap">
+      ${onToggleFavorite
+      ? `<button
+            type="button"
+            class="channel-card__fav-btn${isFav ? ' active' : ''}"
+            aria-label="${isFav ? 'Remove from favorites' : 'Add to favorites'}"
+            aria-pressed="${isFav}"
+            title="${isFav ? 'Remove from favorites' : 'Add to favorites'}"
+          >
+            <i class="${isFav ? 'fa-solid' : 'fa-regular'} fa-heart" aria-hidden="true"></i>
+          </button>`
+      : ''
+    }
       ${safeLogo
       ? `<img
             class="channel-card__logo"
@@ -74,8 +91,25 @@ function createChannelCard(ch, customPlaylistName) {
       : ''
     }
       </div>
+      ${playlistLabel
+      ? `<div class="channel-card__playlist" title="From playlist: ${escHtml(playlistLabel)}">
+            <i class="fa-solid fa-list-ul fa-xs" aria-hidden="true"></i>
+            <span>${escHtml(playlistLabel)}</span>
+          </div>`
+      : ''
+    }
     </div>
   `;
+  if (onToggleFavorite) {
+    const favBtn = card.querySelector('.channel-card__fav-btn');
+    if (favBtn) {
+      favBtn.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        onToggleFavorite(ch, favBtn);
+      });
+    }
+  }
   return card;
 }
 // Category Tabs
@@ -348,12 +382,19 @@ function showSkeletons(grid, count = 24) {
   grid.appendChild(frag);
 }
 // Empty / Error States
-function createEmptyState(hasPlaylists = true) {
+function createEmptyState(hasPlaylists = true, options = {}) {
+  const { isFavoritesMode = false, hasAnyFavorites = false } = options;
   const div = document.createElement('div');
   div.className = 'state-empty';
   div.style.gridColumn = '1 / -1';
-  
-  if (hasPlaylists) {
+
+  if (hasPlaylists && isFavoritesMode && !hasAnyFavorites) {
+    div.innerHTML = `
+      <div class="state-empty__icon"><i class="fa-regular fa-heart"></i></div>
+      <div class="state-empty__title">No favorite channels yet</div>
+      <div class="state-empty__desc">Tap the heart icon on any channel to save it here.</div>
+    `;
+  } else if (hasPlaylists) {
     div.innerHTML = `
       <div class="state-empty__icon"><i class="fa-solid fa-tv"></i></div>
       <div class="state-empty__title">No channels found</div>
@@ -426,15 +467,4 @@ function escHtml(str) {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 }
-export {
-  renderChannelGrid,
-  renderFilterUI,
-  renderPagination,
-  updateStatsBar,
-  showSkeletons,
-  showErrorState,
-  showToast,
-  getInitials,
-  escHtml,
-  isSafeImageUrl,
-};
+export { renderChannelGrid, renderFilterUI, renderPagination, updateStatsBar, showSkeletons, showErrorState, showToast, getInitials, escHtml, isSafeImageUrl };

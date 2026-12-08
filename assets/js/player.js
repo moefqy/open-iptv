@@ -3,6 +3,7 @@ import { initTheme, toggleTheme } from './theme.js';
 import { getInitials, escHtml, showToast, isSafeImageUrl } from './ui.js';
 import { formatCategory } from './channels.js';
 import { getPlaylists, fetchAndParseM3U } from './playlist.js';
+import { isFavorite, toggleFavorite } from './favorites.js';
 // DOM References
 const $ = id => document.getElementById(id);
 const DOM = {
@@ -13,6 +14,7 @@ const DOM = {
   errorDesc: $('video-error-desc'),
   retryBtn: $('retry-btn'),
   backBtn: $('player-back-btn'),
+  favBtn: $('player-fav-btn'),
   themeToggle: $('theme-toggle'),
   // Header
   headerName: $('header-channel-name'),
@@ -31,6 +33,28 @@ window.addEventListener('message', event => {
   if (event.source !== window || !event.data) return;
   if (event.data.type === 'OPEN_IPTV_EXTENSION_READY') isExtensionReady = true;
 });
+// Update visual state of the player header favorite button
+function updateFavoriteButton(active) {
+  if (!DOM.favBtn) return;
+  DOM.favBtn.classList.toggle('active', active);
+  DOM.favBtn.setAttribute('aria-pressed', String(active));
+  const label = active ? 'Remove from favorites' : 'Add to favorites';
+  DOM.favBtn.setAttribute('aria-label', label);
+  DOM.favBtn.title = label;
+  const icon = DOM.favBtn.querySelector('i');
+  if (icon) icon.className = `${active ? 'fa-solid' : 'fa-regular'} fa-heart`;
+}
+// Wire up favorite button for the loaded channel
+function initFavoriteButton(playlistId, channelId) {
+  if (!DOM.favBtn || !playlistId || !channelId) return;
+  DOM.favBtn.hidden = false;
+  updateFavoriteButton(isFavorite(playlistId, channelId));
+  DOM.favBtn.addEventListener('click', () => {
+    const { active } = toggleFavorite(playlistId, channelId);
+    updateFavoriteButton(active);
+    showToast(active ? 'Added to favorites' : 'Removed from favorites');
+  });
+}
 // Handle Back button with fallback to home when opened in a new tab or external link
 function bindBackButton() {
   if (!DOM.backBtn) return;
@@ -104,6 +128,8 @@ async function init() {
       window.history.replaceState(null, '', `/watch/${encodeURIComponent(resolvedPlaylist.slug)}/${encodeURIComponent(channel.slug)}`);
     }
     currentChannel = channel;
+    // Enable favorite button for this channel
+    if (resolvedPlaylist?.id) initFavoriteButton(resolvedPlaylist.id, channel.id);
     // Update page title
     document.title = `${channel.name} | Open IPTV`;
     // Populate UI

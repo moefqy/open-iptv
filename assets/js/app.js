@@ -2,16 +2,8 @@
 import { initTheme, toggleTheme } from './theme.js';
 import { getCategories, getCountries, getQualities, filterChannels, paginate } from './channels.js';
 import { getPlaylists, addPlaylist, updatePlaylist, deletePlaylist, fetchAndParseM3U } from './playlist.js';
-import {
-  renderChannelGrid,
-  renderFilterUI,
-  renderPagination,
-  updateStatsBar,
-  showSkeletons,
-  showErrorState,
-  showToast,
-  escHtml,
-} from './ui.js';
+import { makeFavoriteKey, getFavorites, toggleFavorite, countPlaylistFavorites, removePlaylistFavorites } from './favorites.js';
+import { renderChannelGrid, renderFilterUI, renderPagination, updateStatsBar, showSkeletons, showErrorState, showToast, escHtml } from './ui.js';
 // App State
 const state = {
   filterMode: 'all',
@@ -193,8 +185,19 @@ function render() {
   let displayCountries = state.countries;
   let displayCategories = state.categories;
   let displayQualities = state.qualities;
+  const favSet = getFavorites();
+  const isFavoritesMode = state.filterMode === 'favorites';
+  let hasAnyFavorites = false;
 
-  if (state.filterMode.startsWith('playlist-')) {
+  if (isFavoritesMode) {
+    const rawFavorites = state.allChannels.filter(ch => ch.playlistId && favSet.has(makeFavoriteKey(ch.playlistId, ch.id)));
+    hasAnyFavorites = rawFavorites.length > 0;
+    filtered = filterChannels({ channelsList: rawFavorites, category: catFilter, country: cntFilter, quality: qualFilter, search: state.search });
+    displayCategories = getCategories(rawFavorites);
+    displayCountries = getCountries(state.userCountry, rawFavorites);
+    displayQualities = getQualities(rawFavorites);
+    state.customPlaylistName = null;
+  } else if (state.filterMode.startsWith('playlist-')) {
     const rawCustom = state.customChannels[state.filterMode] || [];
 
     filtered = filterChannels({
@@ -259,7 +262,13 @@ function render() {
   );
   // Render channel cards
   const hasPlaylists = getPlaylists().length > 0;
-  renderChannelGrid(DOM.grid, items, state.customPlaylistName, hasPlaylists);
+  renderChannelGrid(DOM.grid, items, state.customPlaylistName, hasPlaylists, {
+    favorites: favSet,
+    showPlaylistLabel: isFavoritesMode,
+    isFavoritesMode,
+    hasAnyFavorites,
+    onToggleFavorite: handleToggleFavorite,
+  });
   
   // Wire up the tutorial button if it exists
   const tutorialBtn = document.getElementById('tutorial-add-btn');
@@ -325,6 +334,25 @@ function render() {
     }
   }
 }
+// Toggle favorite state for a channel card without navigating
+function handleToggleFavorite(ch, btn) {
+  if (!ch.playlistId) return;
+  const { active } = toggleFavorite(ch.playlistId, ch.id);
+  showToast(active ? 'Added to favorites' : 'Removed from favorites');
+
+  if (state.filterMode === 'favorites') {
+    render();
+    return;
+  }
+
+  btn.classList.toggle('active', active);
+  btn.setAttribute('aria-pressed', String(active));
+  const label = active ? 'Remove from favorites' : 'Add to favorites';
+  btn.setAttribute('aria-label', label);
+  btn.title = label;
+  const icon = btn.querySelector('i');
+  if (icon) icon.className = `${active ? 'fa-solid' : 'fa-regular'} fa-heart`;
+}
 // Event Binding
 function bindEvents() {
   // Filter modes
@@ -362,6 +390,10 @@ function bindEvents() {
       }
     });
   }
+  // Sync favorites UI if restored from browser back-forward cache
+  window.addEventListener('pageshow', e => {
+    if (e.persisted && state.allChannels.length > 0) render();
+  });
   // Theme toggle
   DOM.themeToggle?.addEventListener('click', () => {
     const next = toggleTheme();
@@ -525,7 +557,14 @@ function bindEvents() {
       DOM.playlistName.value = playlist.name;
       DOM.playlistInput.value = playlist.url;
     } else if (btn.classList.contains('delete')) {
+      const favCount = countPlaylistFavorites(id);
+      if (favCount > 0) {
+        const pName = playlist?.name || 'Unnamed Playlist';
+        const favWord = favCount === 1 ? 'favorite channel' : 'favorite channels';
+        if (!window.confirm(`"${pName}" has ${favCount} ${favWord}. Delete this playlist anyway?`)) return;
+      }
       deletePlaylist(id);
+      removePlaylistFavorites(id);
       delete state.customChannels[id];
       if (state.filterMode === id) {
         state.filterMode = 'all';
@@ -576,10 +615,17 @@ function refreshPlaylistModal() {
         const safeName = escHtml(p.name || 'Unnamed Playlist');
         const safeUrl = escHtml(p.url || '');
         const safeId = escHtml(p.id || '');
+        const favCount = countPlaylistFavorites(p.id);
+        const favBadge = favCount > 0
+          ? `<span class="playlist-fav-badge" title="${favCount} favorite ${favCount === 1 ? 'channel' : 'channels'}"><i class="fa-solid fa-heart" aria-hidden="true"></i> ${favCount}</span>`
+          : '';
 
         item.innerHTML = `
           <div style="display:flex; flex-direction:column; flex:1; overflow:hidden;">
-            <div style="font-weight:800; color:var(--text); font-size:0.9rem; margin-bottom:2px;">${safeName}</div>
+            <div style="display:flex; align-items:center; gap:6px; font-weight:800; color:var(--text); font-size:0.9rem; margin-bottom:2px;">
+              <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${safeName}</span>
+              ${favBadge}
+            </div>
             <div class="chip-url" style="color:var(--text-muted); font-weight:normal;" title="${safeUrl}">${safeUrl}</div>
           </div>
           <button class="chip-remove playlist-action-btn edit" data-id="${safeId}" title="Edit" aria-label="Edit playlist">
@@ -615,7 +661,7 @@ function restoreSession() {
     const s = JSON.parse(raw);
     const playlists = getPlaylists();
     const savedMode = s.filterMode || 'all';
-    const isValidMode = savedMode === 'all' || playlists.some(p => p.id === savedMode);
+    const isValidMode = savedMode === 'all' || savedMode === 'favorites' || playlists.some(p => p.id === savedMode);
 
     if (isValidMode) {
       state.filterMode = savedMode;

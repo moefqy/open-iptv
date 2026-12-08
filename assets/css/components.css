@@ -107,6 +107,12 @@
   width: 100%;
   max-width: 1600px;
   margin: 0 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.filter-modes::-webkit-scrollbar {
+  display: none;
 }
 
 .filter-mode-btn {
@@ -121,6 +127,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
   position: relative;
   transition: color var(--transition);
 }
@@ -476,6 +485,45 @@
   gap: 4px;
 }
 
+/* Favorite toggle button at top left */
+.channel-card__fav-btn {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  min-width: 26px;
+  height: 23px;
+  padding: 0 6px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.55);
+  color: rgba(255, 255, 255, 0.9);
+  font-size: var(--fs-micro);
+  line-height: 1;
+  backdrop-filter: blur(4px);
+  border: 1.5px solid rgba(255, 255, 255, 0.14);
+  transition: transform var(--transition), background var(--transition),
+    color var(--transition), border-color var(--transition);
+  z-index: 2;
+}
+
+.channel-card__fav-btn:hover {
+  background: rgba(0, 0, 0, 0.78);
+  color: var(--live-red);
+  transform: scale(1.06);
+}
+
+.channel-card__fav-btn:active {
+  transform: scale(0.94);
+}
+
+.channel-card__fav-btn.active {
+  background: var(--live-red);
+  color: var(--white);
+  border-color: rgba(0, 0, 0, 0.15);
+}
+
 /* Live badge at top right */
 .channel-card__live-badge {
   position: absolute;
@@ -563,6 +611,30 @@
   text-transform: uppercase;
   border: 1.5px solid var(--border);
   white-space: nowrap;
+}
+
+.channel-card__playlist {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-light);
+  font-size: var(--fs-micro);
+  font-weight: 700;
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+.channel-card__playlist i {
+  color: var(--primary);
+  flex-shrink: 0;
+}
+
+.channel-card__playlist span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Skeleton Loading Cards */
@@ -1044,6 +1116,19 @@ dialog::backdrop {
 .saved-playlist-chip .chip-remove.edit:hover {
   color: var(--primary);
   background: var(--primary-dim);
+}
+
+.playlist-fav-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 20px;
+  background: rgba(224, 56, 56, 0.14);
+  color: var(--live-red);
+  font-size: var(--fs-micro);
+  font-weight: 800;
+  flex-shrink: 0;
 }
 
 .stats-search-chip {

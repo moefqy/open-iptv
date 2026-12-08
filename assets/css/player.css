@@ -544,6 +544,30 @@
 }
 
 /* Player Specific Utilities */
+.player-fav-btn[hidden] {
+  display: none;
+}
+
+.player-fav-btn.active {
+  background: var(--live-red);
+  color: var(--white);
+  border-color: color-mix(in srgb, var(--live-red) 70%, black 30%);
+  box-shadow: 0 var(--duo-press) 0 color-mix(in srgb, var(--live-red) 70%, black 30%);
+}
+
+.player-fav-btn.active:hover {
+  background: var(--live-red);
+  color: var(--white);
+  border-color: color-mix(in srgb, var(--live-red) 70%, black 30%);
+  box-shadow: 0 var(--duo-press) 0 color-mix(in srgb, var(--live-red) 70%, black 30%);
+  transform: translateY(-1px);
+}
+
+.player-fav-btn.active:active {
+  transform: translateY(var(--duo-press));
+  box-shadow: 0 0 0 color-mix(in srgb, var(--live-red) 70%, black 30%);
+}
+
 .player-header-meta-flex { margin-right: 8px; display: flex; align-items: center; }
 .player-iframe-hidden { display: none; width: 100%; height: 100%; border: none; position: absolute; top: 0; left: 0; }
 
