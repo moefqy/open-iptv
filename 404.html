@@ -19,6 +19,13 @@
   <link rel="icon" type="image/x-icon" href="/assets/img/favicon.ico" />
   <link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png" />
 
+  <!-- Resource Hints & Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" />
+  <link rel="preload" as="script" href="https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400..800&display=swap" />
+
   <!-- FontAwesome -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css"
     crossorigin="anonymous" />
@@ -27,6 +34,16 @@
   <link rel="stylesheet" href="/assets/css/main.css?v=3" />
   <link rel="stylesheet" href="/assets/css/components.css?v=3" />
   <link rel="stylesheet" href="/assets/css/player.css?v=3" />
+
+  <!-- Module Preloads -->
+  <link rel="modulepreload" href="/assets/js/player.js?v=3" />
+  <link rel="modulepreload" href="/assets/js/theme.js" />
+  <link rel="modulepreload" href="/assets/js/ui.js" />
+  <link rel="modulepreload" href="/assets/js/channels.js" />
+  <link rel="modulepreload" href="/assets/js/playlist.js" />
+  <link rel="modulepreload" href="/assets/js/favorites.js" />
+  <link rel="modulepreload" href="/assets/js/stream-engine.js" />
+  <link rel="modulepreload" href="/assets/js/stream-diagnostics.js" />
 </head>
 
 <body class="player-page">
@@ -265,8 +282,6 @@
     </div>
     <div id="drawer-list" class="drawer-list" role="listbox" aria-label="Channels"></div>
   </aside>
-  <!-- HLS.js -->
-  <script src="https://cdn.jsdelivr.net/npm/hls.js@latest/dist/hls.min.js"></script>
   <!-- Player App -->
   <script type="module" src="/assets/js/player.js?v=3"></script>
 </body>

@@ -23,16 +23,26 @@ function formatHttpError(status, isKey = false) {
   }
 }
 
-// Probe stream URL headers via GET with timeout
+// Probe stream URL headers via GET with timeout and optional caller abort signal
 async function probeGetHeaders(url, options = {}, timeoutMs = 5000) {
+  const { signal: externalSignal, ...fetchOptions } = options || {};
+  if (externalSignal?.aborted) {
+    const abortErr = new Error('The operation was aborted.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
   const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { ...options, method: 'GET', cache: 'no-store', signal: controller.signal });
+    const response = await fetch(url, { ...fetchOptions, method: 'GET', cache: 'no-store', signal: controller.signal });
     response.body?.cancel().catch(() => { });
+    controller.abort();
     return response;
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -54,7 +64,8 @@ function isMixedContentUrl(url) {
 }
 
 // Diagnose why a stream failed to load and return an HTML explanation plus verified status
-async function diagnoseStreamFailure(url, { isKey = false, isExtensionReady = false } = {}) {
+async function diagnoseStreamFailure(url, { isKey = false, isExtensionReady = false, signal } = {}) {
+  if (signal?.aborted) return null;
   if (isMixedContentUrl(url)) {
     return {
       message: 'Stream blocked by Mixed Content.<br><br>Browsers block insecure <code>http://</code> streams on HTTPS websites. Copy the Stream URL below to play in VLC.',
@@ -69,7 +80,8 @@ async function diagnoseStreamFailure(url, { isKey = false, isExtensionReady = fa
   }
 
   try {
-    const response = await probeGetHeaders(url, {}, 5000);
+    const response = await probeGetHeaders(url, { signal }, 5000);
+    if (signal?.aborted) return null;
     if (!response.ok) {
       return { message: formatHttpError(response.status, isKey), status: classifyHttpStatus(response.status, isKey) };
     }
@@ -80,6 +92,7 @@ async function diagnoseStreamFailure(url, { isKey = false, isExtensionReady = fa
       status: 'unavailable',
     };
   } catch (err) {
+    if (signal?.aborted) return null;
     if (isBrowserOffline()) {
       return {
         message: 'No internet connection.<br><br>Check your network connection and click Retry.',
@@ -93,7 +106,8 @@ async function diagnoseStreamFailure(url, { isKey = false, isExtensionReady = fa
       };
     }
     try {
-      await probeGetHeaders(url, { mode: 'no-cors' }, 5000);
+      await probeGetHeaders(url, { mode: 'no-cors', signal }, 5000);
+      if (signal?.aborted) return null;
       const isLocal = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
       if (isExtensionReady) {
         return {
@@ -112,6 +126,7 @@ async function diagnoseStreamFailure(url, { isKey = false, isExtensionReady = fa
         status: 'unavailable',
       };
     } catch (deadErr) {
+      if (signal?.aborted) return null;
       if (isBrowserOffline()) {
         return {
           message: 'No internet connection.<br><br>Check your network connection and click Retry.',

@@ -2,6 +2,7 @@
 import { escHtml } from './ui.js';
 import { formatHttpError, classifyHttpStatus, isBrowserOffline, isMixedContentUrl, diagnoseStreamFailure } from './stream-diagnostics.js';
 
+const HLS_CDN = 'https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js';
 const MPEGTS_CDN = 'https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js';
 const DASH_CDN = 'https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js';
 const loadedScripts = new Map();
@@ -14,9 +15,18 @@ function loadScriptOnce(src, globalCheck) {
     const script = document.createElement('script');
     script.src = src;
     script.async = true;
-    script.onload = () => (globalCheck() ? resolve() : reject(new Error('Playback library loaded without expected global')));
+    script.onload = () => {
+      if (globalCheck()) {
+        resolve();
+      } else {
+        loadedScripts.delete(src);
+        script.remove();
+        reject(new Error('Playback library loaded without expected global'));
+      }
+    };
     script.onerror = () => {
       loadedScripts.delete(src);
+      script.remove();
       reject(new Error('Failed to load playback library'));
     };
     document.head.appendChild(script);
@@ -72,9 +82,45 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
   let dashInstance = null;
   let mpegtsInstance = null;
   let mediaAbort = null;
+  let diagAbort = null;
   let connectTimer = null;
+  let multiView = Boolean(isMultiView);
   let runId = 0;
   let lastStatus = null;
+
+  // Update Multi-View state and dynamically retune active engine buffer/ABR caps
+  function setMultiView(enabled) {
+    const next = Boolean(enabled);
+    if (next === multiView) return;
+    multiView = next;
+    if (hlsInstance?.config) {
+      hlsInstance.config.lowLatencyMode = !multiView;
+      hlsInstance.config.backBufferLength = multiView ? 10 : 30;
+      hlsInstance.config.maxBufferLength = multiView ? 15 : 30;
+      hlsInstance.config.maxMaxBufferLength = multiView ? 30 : 60;
+      hlsInstance.config.maxBufferSize = (multiView ? 20 : 50) * 1000 * 1000;
+    }
+    if (dashInstance) {
+      try {
+        dashInstance.updateSettings({
+          streaming: {
+            abr: {
+              limitBitrateByPortal: true,
+              usePixelRatioInLimitBitrateByPortal: !multiView,
+            },
+            buffer: {
+              bufferTimeAtTopQuality: multiView ? 15 : 30,
+              bufferTimeAtTopQualityLongForm: multiView ? 15 : 30,
+            },
+          },
+        });
+      } catch { /* ignore */ }
+    }
+    if (mpegtsInstance?._config) {
+      mpegtsInstance._config.liveBufferLatencyMaxLatency = multiView ? 3.5 : 5;
+      mpegtsInstance._config.autoCleanupMaxBackwardDuration = multiView ? 15 : 30;
+    }
+  }
 
   // Emit a deduplicated runtime playback status change for the active run
   function emitStatus(currentRunId, status) {
@@ -86,19 +132,28 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
   // Report an error and optionally run async diagnostics to refine the cause
   function reportFailure(currentRunId, initialMsg, showRetry, { diagUrl = null, isKey = false, status = 'unavailable' } = {}) {
     if (currentRunId !== runId) return;
+    if (diagAbort) {
+      diagAbort.abort();
+      diagAbort = null;
+    }
     emitStatus(currentRunId, diagUrl ? 'loading' : status);
     onError?.(initialMsg, showRetry);
     if (!diagUrl) return;
     if (onErrorUpdate) onErrorUpdate('Diagnosing stream...');
-    diagnoseStreamFailure(diagUrl, { isKey, isExtensionReady: getExtensionReady() }).then(result => {
-      if (currentRunId !== runId) return;
+    const controller = new AbortController();
+    diagAbort = controller;
+    diagnoseStreamFailure(diagUrl, { isKey, isExtensionReady: getExtensionReady(), signal: controller.signal }).then(result => {
+      if (diagAbort === controller) diagAbort = null;
+      if (currentRunId !== runId || !result) return;
       emitStatus(currentRunId, result.status);
       if (onErrorUpdate) onErrorUpdate(result.message);
       else onError?.(result.message, showRetry);
+    }).catch(() => {
+      if (diagAbort === controller) diagAbort = null;
     });
   }
 
-  // Release all active playback engines, media listeners, and timers
+  // Release all active playback engines, media listeners, diagnostic probes, and timers
   function stop() {
     runId++;
     lastStatus = null;
@@ -107,6 +162,10 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
     if (mediaAbort) {
       mediaAbort.abort();
       mediaAbort = null;
+    }
+    if (diagAbort) {
+      diagAbort.abort();
+      diagAbort = null;
     }
     if (hlsInstance) {
       hlsInstance.destroy();
@@ -137,7 +196,7 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
   }
 
   // Play an MPEG-DASH (.mpd) stream via lazy-loaded dash.js
-  async function startDash(url, currentRunId, muted) {
+  async function startDash(url, currentRunId) {
     if (isMixedContentUrl(url)) {
       reportFailure(currentRunId, 'Stream blocked by Mixed Content.<br><br>Browsers block insecure <code>http://</code> streams on HTTPS websites. Copy the Stream URL below to play in VLC.', false);
       return;
@@ -151,16 +210,19 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
     if (currentRunId !== runId) return;
 
     video.style.display = 'block';
-    if (typeof muted === 'boolean') video.muted = muted;
 
     const player = window.dashjs.MediaPlayer().create();
     player.updateSettings({
       debug: { logLevel: 0 },
       streaming: {
+        abr: {
+          limitBitrateByPortal: true,
+          usePixelRatioInLimitBitrateByPortal: !multiView,
+        },
         buffer: {
           fastSwitchEnabled: true,
-          bufferTimeAtTopQuality: isMultiView ? 15 : 30,
-          bufferTimeAtTopQualityLongForm: isMultiView ? 15 : 30,
+          bufferTimeAtTopQuality: multiView ? 15 : 30,
+          bufferTimeAtTopQualityLongForm: multiView ? 15 : 30,
         },
         retryAttempts: { MPD: 0, XLinkExpansion: 0, MediaSegment: 1, InitializationSegment: 1, BitstreamSwitchingSegment: 0, IndexSegment: 0, other: 0 },
       },
@@ -237,7 +299,7 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
   }
 
   // Play an MPEG-TS (.ts / .m2ts / .flv) stream via lazy-loaded mpegts.js
-  async function startMpegTs(url, currentRunId, muted, isFallback = false) {
+  async function startMpegTs(url, currentRunId, isFallback = false) {
     if (isMixedContentUrl(url)) {
       reportFailure(currentRunId, 'Stream blocked by Mixed Content.<br><br>Browsers block insecure <code>http://</code> streams on HTTPS websites. Copy the Stream URL below to play in VLC.', false);
       return;
@@ -258,7 +320,6 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
     const pathname = getUrlPathname(url);
     const tsType = pathname.endsWith('.flv') ? 'flv' : 'mpegts';
     video.style.display = 'block';
-    if (typeof muted === 'boolean') video.muted = muted;
 
     const player = window.mpegts.createPlayer(
       { type: tsType, isLive: true, url },
@@ -266,10 +327,10 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
         enableWorker: false, // Keep requests on main thread so Companion CORS bypass can intercept them
         enableStashBuffer: true,
         liveBufferLatencyChasing: true,
-        liveBufferLatencyMaxLatency: isMultiView ? 3.5 : 5,
+        liveBufferLatencyMaxLatency: multiView ? 3.5 : 5,
         liveBufferLatencyMinRemain: 0.8,
         autoCleanupSourceBuffer: true,
-        autoCleanupMaxBackwardDuration: isMultiView ? 15 : 30,
+        autoCleanupMaxBackwardDuration: multiView ? 15 : 30,
         autoCleanupMinBackwardDuration: 10,
       }
     );
@@ -330,7 +391,7 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
   }
 
   // Play a direct HTML5 video file (.mp4 / .webm) natively
-  function startDirectVideo(url, currentRunId, muted) {
+  function startDirectVideo(url, currentRunId) {
     if (isMixedContentUrl(url)) {
       reportFailure(currentRunId, 'Stream blocked by Mixed Content.<br><br>Browsers block insecure <code>http://</code> streams on HTTPS websites. Copy the Stream URL below to play in VLC.', false);
       return;
@@ -344,7 +405,6 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
       if (detected) emitStatus(currentRunId, detected);
     };
     video.style.display = 'block';
-    if (typeof muted === 'boolean') video.muted = muted;
     video.src = url;
     video.addEventListener('loadedmetadata', () => {
       if (currentRunId !== runId) return;
@@ -361,27 +421,47 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
     }, { once: true, signal });
   }
 
-  // Play an HLS (.m3u8) stream via HLS.js or Safari native HLS, with raw TS fallback
-  function startHls(url, currentRunId, muted) {
+  // Play an HLS (.m3u8) stream via lazy-loaded HLS.js or Safari native HLS, with raw TS fallback
+  async function startHls(url, currentRunId) {
     if (isMixedContentUrl(url)) {
       reportFailure(currentRunId, 'Stream blocked by Mixed Content.<br><br>Browsers block insecure <code>http://</code> streams on HTTPS websites. Copy the Stream URL below to play in VLC.', false);
       return;
     }
+    let hlsLoaded = Boolean(window.Hls);
+    if (!hlsLoaded) {
+      try {
+        await loadScriptOnce(HLS_CDN, () => Boolean(window.Hls));
+        hlsLoaded = true;
+      } catch {
+        hlsLoaded = false;
+      }
+      if (currentRunId !== runId) return;
+    }
     video.style.display = 'block';
-    if (typeof muted === 'boolean') video.muted = muted;
 
-    if (window.Hls && Hls.isSupported()) {
+    const Hls = window.Hls;
+    if (hlsLoaded && Hls?.isSupported()) {
       mediaAbort = new AbortController();
       const { signal } = mediaAbort;
       const hls = new Hls({
-        enableWorker: false, // Disabled so CORS extensions can intercept requests
-        lowLatencyMode: true,
-        backBufferLength: isMultiView ? 10 : 30,
-        maxBufferLength: isMultiView ? 15 : 30,
-        maxMaxBufferLength: isMultiView ? 30 : 60,
-        maxBufferSize: (isMultiView ? 20 : 50) * 1000 * 1000,
+        enableWorker: true, // Offloads transmuxing off main thread while network requests stay on main thread for CORS bypass
+        capLevelToPlayerSize: true,
+        capLevelOnFPSDrop: true,
+        startFragPrefetch: true,
+        lowLatencyMode: !multiView,
+        backBufferLength: multiView ? 10 : 30,
+        maxBufferLength: multiView ? 15 : 30,
+        maxMaxBufferLength: multiView ? 30 : 60,
+        maxBufferSize: (multiView ? 20 : 50) * 1000 * 1000,
         manifestLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 10000, timeoutRetry: null, errorRetry: null } },
-        playlistLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 10000, timeoutRetry: null, errorRetry: null } },
+        playlistLoadPolicy: {
+          default: {
+            maxTimeToFirstByteMs: 8000,
+            maxLoadTimeMs: 10000,
+            timeoutRetry: { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 1500 },
+            errorRetry: { maxNumRetry: 2, retryDelayMs: 500, maxRetryDelayMs: 2000 },
+          },
+        },
       });
       let detectedType = null;
       let mediaPlayable = false;
@@ -436,7 +516,7 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
               if (!pathname.endsWith('.m3u8') && !pathname.endsWith('.m3u')) {
                 mediaAbort?.abort();
                 mediaAbort = null;
-                startMpegTs(url, currentRunId, muted, true);
+                startMpegTs(url, currentRunId, true);
               } else {
                 reportFailure(currentRunId, 'Invalid stream manifest.<br><br>The server returned an unsupported or non-HLS playlist.', true);
               }
@@ -497,6 +577,8 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
       video.addEventListener('error', () => {
         reportFailure(currentRunId, 'The stream could not be loaded...', true, { diagUrl: url, isKey: false });
       }, { once: true, signal });
+    } else if (!hlsLoaded) {
+      reportFailure(currentRunId, 'Failed to load HLS playback library.<br><br>Check your network connection and retry.', true);
     } else {
       reportFailure(currentRunId, 'Your browser does not support HLS streaming. Try Chrome, Firefox, or Safari.', false);
     }
@@ -548,22 +630,23 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
       }
       return;
     }
+    if (typeof muted === 'boolean') video.muted = muted;
     if (type === 'dash') {
-      startDash(url, currentRunId, muted);
+      startDash(url, currentRunId);
       return;
     }
     if (type === 'mpegts') {
-      startMpegTs(url, currentRunId, muted, false);
+      startMpegTs(url, currentRunId, false);
       return;
     }
     if (type === 'direct') {
-      startDirectVideo(url, currentRunId, muted);
+      startDirectVideo(url, currentRunId);
       return;
     }
-    startHls(url, currentRunId, muted);
+    startHls(url, currentRunId);
   }
 
-  return { play, stop, destroy: stop };
+  return { play, stop, setMultiView, destroy: stop };
 }
 
 export { detectStreamType, normalizeStreamUrl, classifyMediaDuration, createStreamController };

@@ -449,6 +449,7 @@ function setMultiViewLayout(nextLayout) {
   mvLayout = nextLayout;
   if (DOM.mvGrid) DOM.mvGrid.className = `mv-grid mv-layout-${mvLayout}`;
   DOM.mainContent?.classList.toggle('is-multiview', mvLayout > 1);
+  primaryController?.setMultiView(mvLayout > 1);
 
   if (mvLayout === 1) {
     const target = mvSlots[mvFocusedSlot]?.channel ? mvSlots[mvFocusedSlot] : mvSlots.find(s => s.channel);
@@ -997,6 +998,7 @@ function bindSwitcherAndDrawer() {
           mvLayout = 1;
           if (DOM.mvGrid) DOM.mvGrid.className = 'mv-grid mv-layout-1';
           DOM.mainContent?.classList.remove('is-multiview');
+          primaryController?.setMultiView(false);
           syncMultiViewToolbarUI();
         }
         loadChannelIntoPlayer(ch, playlist, chs, { pushHistory: false });
@@ -1237,7 +1239,7 @@ function getPrimaryController() {
     primaryController = createStreamController({
       video: DOM.video,
       iframe: DOM.iframe,
-      isMultiView: false,
+      isMultiView: mvLayout > 1,
       getExtensionReady: () => isExtensionReady,
       onLoading: showLoading,
       onReady: hideLoading,

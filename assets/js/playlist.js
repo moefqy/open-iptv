@@ -3,6 +3,10 @@
 const PLAYLIST_KEY = 'open-iptv-playlist-url';
 const LOCAL_DB_NAME = 'open-iptv-local-playlists';
 const LOCAL_STORE_NAME = 'files';
+const NON_ASCII_REGEX = /[^\x00-\x7f]/;
+const EXTINF_ATTR_REGEX = /([a-zA-Z0-9-]+)="([^"]*)"/g;
+const BRACKET_TAG_REGEX = /\s*(\([^)]+\)|\[[^\]]+\])\s*/g;
+const NAME_WORD_SPLIT_REGEX = /[\s\-_]+/;
 
 // Open IndexedDB store for uploaded local M3U file contents
 function openLocalPlaylistDB() {
@@ -59,9 +63,11 @@ async function deleteLocalPlaylistContent(id) {
 
 // Build a clean URL slug from a playlist name, falling back to its ID
 function slugifyPlaylistName(name, fallbackId) {
-  const slug = (name || '')
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
+  const raw = name || '';
+  const normalized = NON_ASCII_REGEX.test(raw)
+    ? raw.normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    : raw;
+  const slug = normalized
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
@@ -251,14 +257,14 @@ function hashId(str) {
 
 // Build a clean, URL-safe base slug prefixed with country code
 function buildBaseSlug(name, country, url) {
-  const countryPart = (country || '')
-    .split(/[;,|]/)[0]
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '') || 'xx';
-  const namePart = (name || '')
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
+  const countryPart = country
+    ? country.split(/[;,|]/)[0].trim().toLowerCase().replace(/[^a-z0-9]/g, '') || 'xx'
+    : 'xx';
+  const rawName = name || '';
+  const normalizedName = NON_ASCII_REGEX.test(rawName)
+    ? rawName.normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    : rawName;
+  const namePart = normalizedName
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '') || `ch-${shortHash(`${name}|${url}`)}`;
@@ -267,6 +273,8 @@ function buildBaseSlug(name, country, url) {
 
 const QUALITY_KEYWORDS = ['2160P', '4K', '8K', 'UHD', '1080P', '1080I', 'FHD', '720P', '720I', 'HD', '576P', '480P', 'SD', '360P', '240P', '144P', 'LQ'];
 const QUALITY_TAG_REGEX = /^(\d{3,4}[pi]|4k|8k|uhd|fhd|hd|sd|lq)$/i;
+const URL_QUALITY_GATE_REGEX = new RegExp(`[^a-z0-9](?:${QUALITY_KEYWORDS.join('|')})(?:[^a-z0-9]|$)`, 'i');
+const URL_QUALITY_MATCHERS = QUALITY_KEYWORDS.map(kw => [kw, new RegExp(`[^a-z0-9]${kw}(?:[^a-z0-9]|$)`, 'i')]);
 
 // Check whether a tag list already contains a quality tag
 function hasQualityTag(tags) {
@@ -275,45 +283,52 @@ function hasQualityTag(tags) {
 
 // Parse raw M3U text into channel objects.
 function parseM3U(text) {
-  const lines = text.replace(/^\uFEFF/, '').split('\n').map(l => l.trim()).filter(Boolean);
+  if (!text) return [];
   const channels = [];
-  const usedSlugs = new Set();
+  const usedSlugs = new Map();
   let current = null;
+  const len = text.length;
+  let pos = text.charCodeAt(0) === 0xfeff ? 1 : 0;
 
-  for (const line of lines) {
-    if (line.startsWith('#EXTINF')) {
-      current = parseExtInf(line);
-    } else if (line.startsWith('http') || line.startsWith('rtsp')) {
-      if (current) {
-        current.url = line;
+  while (pos < len) {
+    const nl = text.indexOf('\n', pos);
+    const end = nl === -1 ? len : nl;
+    if (end > pos) {
+      const line = text.slice(pos, end).trim();
+      if (line) {
+        if (line.startsWith('#EXTINF')) {
+          current = parseExtInf(line);
+        } else if (current && (line.startsWith('http') || line.startsWith('rtsp'))) {
+          current.url = line;
 
-        if (!hasQualityTag(current.tags)) {
-          const urlUpper = line.toUpperCase();
-          for (const kw of QUALITY_KEYWORDS) {
-            const regex = new RegExp(`[^A-Z0-9]${kw}([^A-Z0-9]|$)`);
-            if (regex.test(urlUpper)) {
-              current.tags.push(kw);
-              break;
+          if (!hasQualityTag(current.tags) && URL_QUALITY_GATE_REGEX.test(line)) {
+            for (const [kw, regex] of URL_QUALITY_MATCHERS) {
+              if (regex.test(line)) {
+                current.tags.push(kw);
+                break;
+              }
             }
           }
-        }
 
-        const baseSlug = buildBaseSlug(current.name, current.country, line);
-        let slug = baseSlug;
-        if (usedSlugs.has(slug)) {
-          let n = 2;
-          while (usedSlugs.has(`${baseSlug}-${n}`)) n++;
-          slug = `${baseSlug}-${n}`;
-        }
-        usedSlugs.add(slug);
-        current.slug = slug;
-        current.id = `custom-${hashId(`${slug}|${line}`)}`;
+          const baseSlug = buildBaseSlug(current.name, current.country, line);
+          let slug = baseSlug;
+          let nextN = usedSlugs.get(baseSlug);
+          if (nextN !== undefined) {
+            while (usedSlugs.has(`${baseSlug}-${nextN}`)) nextN++;
+            slug = `${baseSlug}-${nextN}`;
+            usedSlugs.set(baseSlug, nextN + 1);
+          }
+          usedSlugs.set(slug, 2);
+          current.slug = slug;
+          current.id = `custom-${hashId(`${slug}|${line}`)}`;
 
-        current.isCustom = true;
-        channels.push(current);
-        current = null;
+          current.isCustom = true;
+          channels.push(current);
+          current = null;
+        }
       }
     }
+    pos = nl === -1 ? len : nl + 1;
   }
 
   return channels;
@@ -336,9 +351,9 @@ function parseExtInf(line) {
   let tvgId = '';
 
   // 1. Extract attributes
-  const attrRegex = /([a-zA-Z0-9-]+)="([^"]*)"/g;
+  EXTINF_ATTR_REGEX.lastIndex = 0;
   let match;
-  while ((match = attrRegex.exec(line)) !== null) {
+  while ((match = EXTINF_ATTR_REGEX.exec(line)) !== null) {
     const key = match[1].toLowerCase();
     const val = match[2];
 
@@ -378,15 +393,15 @@ function parseExtInf(line) {
 
   // 4. Resolve Quality from Tags and Name
   const tags = [];
-  channel.name = channel.name.replace(/\s*(\([^)]+\)|\[[^\]]+\])\s*/g, (match, tag) => {
-    let cleanTag = tag.replace(/^[[(](.*)[\])]$/, '$1').trim();
+  channel.name = channel.name.replace(BRACKET_TAG_REGEX, (_, tag) => {
+    const cleanTag = tag.slice(1, -1).trim();
     if (cleanTag) tags.push(cleanTag);
     return ' ';
   }).trim();
 
   // 5. Extract common quality markers from raw name words (only if none found yet)
   if (!hasQualityTag(tags)) {
-    const nameWords = channel.name.toUpperCase().split(/[\s\-_]+/);
+    const nameWords = channel.name.toUpperCase().split(NAME_WORD_SPLIT_REGEX);
     for (const kw of QUALITY_KEYWORDS) {
       if (nameWords.includes(kw)) {
         tags.push(kw);

@@ -508,19 +508,18 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.55);
-  color: rgba(255, 255, 255, 0.9);
+  background: color-mix(in srgb, var(--black) 72%, transparent);
+  color: var(--white);
   font-size: var(--fs-micro);
   line-height: 1;
-  backdrop-filter: blur(4px);
-  border: 1.5px solid rgba(255, 255, 255, 0.14);
+  border: 1.5px solid color-mix(in srgb, var(--white) 16%, transparent);
   transition: transform var(--transition), background var(--transition),
     color var(--transition), border-color var(--transition);
   z-index: 2;
 }
 
 .channel-card__fav-btn:hover {
-  background: rgba(0, 0, 0, 0.78);
+  background: color-mix(in srgb, var(--black) 88%, transparent);
   color: var(--live-red);
   transform: scale(1.06);
 }
@@ -532,20 +531,19 @@
 .channel-card__fav-btn.active {
   background: var(--live-red);
   color: var(--white);
-  border-color: rgba(0, 0, 0, 0.15);
+  border-color: color-mix(in srgb, var(--black) 15%, transparent);
 }
 
 .channel-card__img-tag {
-  background: rgba(0, 0, 0, 0.75);
-  color: rgba(255, 255, 255, 0.9);
+  background: color-mix(in srgb, var(--black) 82%, transparent);
+  color: var(--white);
   font-size: var(--fs-micro);
   font-weight: 700;
   padding: 1px 4px;
   border-radius: 3px;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  backdrop-filter: blur(4px);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid color-mix(in srgb, var(--white) 14%, transparent);
 }
 
 .channel-card__body {
