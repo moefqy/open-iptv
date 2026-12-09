@@ -79,6 +79,7 @@ let isExtensionReady = false;
 let epgRequestId = 0;
 let epgActiveListener = null;
 let epgActiveTimer = null;
+let epgLoaded = false;
 const DRAWER_ROW_H = 58;
 const DRAWER_OVERSCAN = 8;
 let mvLayout = 1;
@@ -93,11 +94,25 @@ const mvSlots = [
   { index: 3, channel: null, playlist: null, channels: [], status: 'loading', el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, controller: null },
 ];
 let primaryController = null;
-// Detect Companion Extension when content.js signals ready
+// Return the current page origin for same-origin extension postMessage calls
+function getMessageOrigin() {
+  return window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
+}
+// Detect Companion Extension when content.js signals ready and retry pending EPG lookup
 window.addEventListener('message', event => {
+  const targetOrigin = getMessageOrigin();
   if (event.source !== window || !event.data) return;
-  if (event.data.type === 'OPEN_IPTV_EXTENSION_READY') isExtensionReady = true;
+  if (targetOrigin !== '*' && event.origin !== targetOrigin) return;
+  if (event.data.type === 'OPEN_IPTV_EXTENSION_READY') {
+    const wasReady = isExtensionReady;
+    isExtensionReady = true;
+    const focusedChannel = mvSlots[mvFocusedSlot]?.channel || currentChannel;
+    if (!epgLoaded && focusedChannel && (!wasReady || !epgActiveListener)) {
+      fetchEpgData(focusedChannel.tvgId || focusedChannel.id);
+    }
+  }
 });
+window.postMessage({ type: 'OPEN_IPTV_PING_EXTENSION' }, getMessageOrigin());
 // Safely decode a URI path segment
 function safeDecode(str) {
   try { return decodeURIComponent(str); } catch { return str; }
@@ -1215,6 +1230,7 @@ async function init() {
 // Hide EPG panel and cancel any pending EPG listener when switching channels
 function resetEpgPanel() {
   epgRequestId++;
+  epgLoaded = false;
   if (epgActiveListener) {
     window.removeEventListener('message', epgActiveListener);
     epgActiveListener = null;
@@ -1229,19 +1245,37 @@ function resetEpgPanel() {
 // Request EPG data for the current channel from the Companion extension
 function fetchEpgData(tvgId) {
   if (!tvgId) return;
+  if (epgActiveListener) {
+    window.removeEventListener('message', epgActiveListener);
+    epgActiveListener = null;
+  }
+  if (epgActiveTimer) {
+    clearTimeout(epgActiveTimer);
+    epgActiveTimer = null;
+  }
   const reqId = ++epgRequestId;
+  const targetOrigin = getMessageOrigin();
   const listener = event => {
     if (event.source !== window || !event.data) return;
+    if (targetOrigin !== '*' && event.origin !== targetOrigin) return;
     if (event.data.type === 'OPEN_IPTV_EPG_RESPONSE' && event.data.tvgId === tvgId) {
       window.removeEventListener('message', listener);
       if (epgActiveListener === listener) epgActiveListener = null;
+      if (epgActiveTimer) {
+        clearTimeout(epgActiveTimer);
+        epgActiveTimer = null;
+      }
       if (reqId !== epgRequestId) return;
-      renderEpg(event.data.response);
+      isExtensionReady = true;
+      if (event.data.response?.success) {
+        epgLoaded = true;
+        renderEpg(event.data.response);
+      }
     }
   };
   epgActiveListener = listener;
   window.addEventListener('message', listener);
-  window.postMessage({ type: 'OPEN_IPTV_GET_EPG', tvgId }, '*');
+  window.postMessage({ type: 'OPEN_IPTV_GET_EPG', tvgId }, targetOrigin);
   epgActiveTimer = setTimeout(() => {
     window.removeEventListener('message', listener);
     if (epgActiveListener === listener) epgActiveListener = null;

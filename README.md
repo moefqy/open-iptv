@@ -19,7 +19,7 @@ A free, open-source IPTV channel browser and player built with pure HTML, CSS, a
 - **Multi-View**: Watch 1, 2, or 4 streams side-by-side with single-screen audio focus.
 - **Channel Switcher Drawer**: Virtualized slide-out channel list inside the player with instant search, cross-playlist switching, and Prev/Next controls.
 - **Premium Design**: Beautiful, modern aesthetic with dynamic micro-animations and system-aware light/dark themes.
-- **Companion Extension**: Enhance your experience with the [Open IPTV Companion Extension](https://github.com/moefqy/open-iptv-companion-extension) to resolve cross-origin (CORS) playback restrictions and load custom XMLTV guides for real-time schedules.
+- **Companion Extension**: Enhance your experience with the [Open IPTV Companion Extension](https://github.com/moefqy/open-iptv-companion) to resolve cross-origin (CORS) playback restrictions and load custom XMLTV guides for real-time schedules.
 - **Zero Build Step**: Pure static files with no complex build processes.
 
 ## How to use?
