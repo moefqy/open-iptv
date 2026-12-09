@@ -376,7 +376,8 @@
   object-fit: contain;
 }
 
-.player-info-logo.errored {
+.player-info-logo.errored,
+.player-info-logo:not([src]) {
   display: none;
 }
 

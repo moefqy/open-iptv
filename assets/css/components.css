@@ -186,6 +186,7 @@
   background: var(--surface-2);
   border: var(--duo-border-w) solid var(--border);
   white-space: nowrap;
+  flex-shrink: 0;
   transition: all var(--transition);
   cursor: pointer;
 }
@@ -383,7 +384,11 @@
   justify-content: space-between;
 }
 
-.filter-chip .fi {
+.filter-chip .flag-icon {
+  width: 1.333333em;
+  height: 1em;
+  max-width: none;
+  object-fit: contain;
   flex-shrink: 0;
 }
 

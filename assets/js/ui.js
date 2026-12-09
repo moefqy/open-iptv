@@ -1,10 +1,43 @@
 // ui.js — DOM rendering helpers
 import { formatCategory, parseScopedToken } from './channels.js';
 import { makeFavoriteKey } from './favorites.js';
-// Return flag icon markup for a valid ISO 2-letter country code
+const FLAG_ICON_BASE = 'https://cdnjs.cloudflare.com/ajax/libs/flag-icons/7.2.1/flags/4x3';
+const MAX_FAILED_LOGOS = 5000;
+const failedFlagCodes = new Set();
+const failedLogoUrls = new Set();
+// Check whether a channel logo URL previously failed to load
+function hasFailedLogo(url) {
+  return typeof url === 'string' && failedLogoUrls.has(url.trim());
+}
+// Record a failed channel logo URL so it is not re-requested repeatedly
+function markLogoFailed(url) {
+  if (typeof url !== 'string') return;
+  const clean = url.trim();
+  if (!clean) return;
+  if (failedLogoUrls.size >= MAX_FAILED_LOGOS) failedLogoUrls.clear();
+  failedLogoUrls.add(clean);
+}
+// Cache broken channel card logo URLs and reveal initials fallback
+function handleCardLogoError(e) {
+  const img = e.target;
+  if (!img || img.tagName !== 'IMG' || !img.classList.contains('channel-card__logo')) return;
+  markLogoFailed(img.getAttribute('src') || '');
+  img.classList.add('errored');
+}
+// Remove a failed flag SVG cleanly and cache the missing code
+function handleFlagImageError(e) {
+  const img = e.target;
+  if (!img || img.tagName !== 'IMG' || !img.classList.contains('flag-icon')) return;
+  const code = img.dataset.flagCode;
+  if (code) failedFlagCodes.add(code);
+  img.remove();
+}
+// Return lazy SVG flag markup for a 2-letter country code with generic fallback
 function getCountryFlag(countryCode) {
-  if (!countryCode || !/^[a-z]{2}$/i.test(countryCode)) return '<i class="fa-solid fa-globe"></i>';
-  return `<span class="fi fi-${countryCode.toLowerCase()}"></span>`;
+  if (!countryCode || !/^[a-z]{2}$/i.test(countryCode)) return '<i class="fa-solid fa-globe" aria-hidden="true"></i>';
+  const code = countryCode.toLowerCase();
+  if (failedFlagCodes.has(code)) return '';
+  return `<img class="flag-icon" src="${FLAG_ICON_BASE}/${code}.svg" alt="" width="18" height="14" loading="lazy" decoding="async" data-flag-code="${code}" />`;
 }
 // Allow only http/https image URLs for channel logos
 function isSafeImageUrl(url) {
@@ -15,6 +48,10 @@ function isSafeImageUrl(url) {
 // Render the channel card grid or an empty state
 function renderChannelGrid(grid, channels, customPlaylistName, hasPlaylists = true, options = {}) {
   if (!grid) return;
+  if (!grid._logoErrorBound) {
+    grid._logoErrorBound = true;
+    grid.addEventListener('error', handleCardLogoError, true);
+  }
   grid.innerHTML = '';
   if (!channels || channels.length === 0) {
     grid.appendChild(createEmptyState(hasPlaylists, options));
@@ -26,7 +63,7 @@ function renderChannelGrid(grid, channels, customPlaylistName, hasPlaylists = tr
   }
   grid.appendChild(fragment);
 }
-// Create a single channel card element.
+// Create a single channel card element
 function createChannelCard(ch, customPlaylistName, options = {}) {
   const { favorites, onToggleFavorite, showPlaylistLabel = false } = options;
   const card = document.createElement('a');
@@ -38,10 +75,11 @@ function createChannelCard(ch, customPlaylistName, options = {}) {
     card.href = `./watch/${encodeURIComponent(ch.slug)}`;
   }
   card.setAttribute('data-channel-id', ch.id);
+  if (ch.playlistId) card.setAttribute('data-playlist-id', ch.playlistId);
   card.setAttribute('aria-label', `Watch ${ch.name}`);
   const initials = getInitials(ch.name);
   const categoryLabel = ch.categories[0] ? formatCategory(ch.categories[0]) : '';
-  const safeLogo = isSafeImageUrl(ch.logo) ? ch.logo.trim() : '';
+  const safeLogo = isSafeImageUrl(ch.logo) && !hasFailedLogo(ch.logo) ? ch.logo.trim() : '';
   const isFav = Boolean(favorites && ch.playlistId && favorites.has(makeFavoriteKey(ch.playlistId, ch.id)));
   const playlistLabel = showPlaylistLabel && ch.playlistName ? ch.playlistName : '';
   card.innerHTML = `
@@ -64,7 +102,7 @@ function createChannelCard(ch, customPlaylistName, options = {}) {
             src="${escHtml(safeLogo)}"
             alt="${escHtml(ch.name)} logo"
             loading="lazy"
-            onerror="this.classList.add('errored')"
+            decoding="async"
           />
           <span class="channel-card__initials" aria-hidden="true">${escHtml(initials)}</span>`
       : `<span class="channel-card__initials" style="display:flex;align-items:center;justify-content:center;width:100%;height:100%;" aria-hidden="true">${escHtml(initials)}</span>`
@@ -112,140 +150,207 @@ function createChannelCard(ch, customPlaylistName, options = {}) {
   return card;
 }
 // Category Tabs
-// Render custom filter tabs and sublist chips.
-function renderFilterUI(modeContainer, sublistContainer, countries, categories, qualities, state, onFilterSelect, playlistScopes = []) {
-  if (!modeContainer || !sublistContainer) return;
-  // 1. Update active state on mode buttons
-  const modeBtns = modeContainer.querySelectorAll('.filter-mode-btn');
-  modeBtns.forEach(btn => {
-    if (btn.getAttribute('data-mode') === state.filterMode) {
-      btn.classList.add('active');
-    } else {
-      btn.classList.remove('active');
-    }
-  });
-  // 2. Render primary country chips
+// Toggle active state on existing country filter chips without rebuilding DOM
+function syncCountryChipActiveStates(sublistContainer, activeCountry) {
+  const isArr = Array.isArray(activeCountry);
+  const children = sublistContainer.children;
+  for (let i = 0; i < children.length; i++) {
+    const btn = children[i];
+    const val = btn.dataset.country;
+    const isActive = val === 'all'
+      ? activeCountry === 'all'
+      : isArr ? activeCountry.includes(val) : activeCountry === val;
+    btn.classList.toggle('active', isActive);
+  }
+}
+// Build a compact signature for a country list to detect structural changes
+function getCountriesKey(countries) {
+  let key = '';
+  for (let i = 0; i < countries.length; i++) {
+    key += `${countries[i].id}:${countries[i].count},`;
+  }
+  return key;
+}
+// Render or reconcile the horizontal country filter chips while preserving scroll position
+function renderCountryFilter(sublistContainer, countries, state, onFilterSelect, options = {}) {
+  if (!sublistContainer) return;
+  if (!sublistContainer._flagErrorBound) {
+    sublistContainer._flagErrorBound = true;
+    sublistContainer.addEventListener('error', handleFlagImageError, true);
+  }
+  if (!sublistContainer._countryClickBound) {
+    sublistContainer._countryClickBound = true;
+    sublistContainer.addEventListener('click', e => {
+      const chip = e.target.closest('.filter-chip[data-country]');
+      if (!chip || typeof sublistContainer._onFilterSelect !== 'function') return;
+      sublistContainer._onFilterSelect('country', chip.dataset.country);
+    });
+  }
+  sublistContainer._onFilterSelect = onFilterSelect;
   const wrap = document.getElementById('filter-sublist-wrap');
   if (wrap) wrap.style.display = 'block';
-  sublistContainer.innerHTML = '';
+  const countriesKey = getCountriesKey(countries);
+  const sameList = sublistContainer._countriesRef === countries || sublistContainer._countriesKey === countriesKey;
+  if (!options.forceRebuild && sameList && sublistContainer.childElementCount === countries.length + 1) {
+    sublistContainer._countriesRef = countries;
+    syncCountryChipActiveStates(sublistContainer, state.country);
+    if (options.resetScroll) sublistContainer.scrollLeft = 0;
+    return;
+  }
+  const prevScroll = options.resetScroll ? 0 : sublistContainer.scrollLeft;
   const frag = document.createDocumentFragment();
-
-  // "All" chip to clear country selection
   const clearChip = document.createElement('button');
-  const isModeAllActive = state.country === 'all';
-  clearChip.className = `filter-chip ${isModeAllActive ? 'active' : ''}`;
+  clearChip.className = `filter-chip ${state.country === 'all' ? 'active' : ''}`;
   clearChip.type = 'button';
+  clearChip.dataset.country = 'all';
   clearChip.textContent = 'All';
-  clearChip.onclick = () => onFilterSelect('country', 'all');
   frag.appendChild(clearChip);
-
+  const isArr = Array.isArray(state.country);
   for (const c of countries) {
     const chip = document.createElement('button');
-    const isActive = Array.isArray(state.country) ? state.country.includes(c.id) : state.country === c.id;
+    const isActive = isArr ? state.country.includes(c.id) : state.country === c.id;
     chip.className = `filter-chip ${isActive ? 'active' : ''}`;
     chip.type = 'button';
+    chip.dataset.country = c.id;
     if (c.id === 'XX') {
       chip.innerHTML = `Undefined <span class="chip-count">${c.count}</span>`;
     } else {
-      chip.innerHTML = `${getCountryFlag(c.id)} ${escHtml(c.id.toUpperCase())} <span class="chip-count">${c.count}</span>`;
+      const flag = getCountryFlag(c.id);
+      chip.innerHTML = `${flag ? `${flag} ` : ''}${escHtml(c.id.toUpperCase())} <span class="chip-count">${c.count}</span>`;
     }
-    chip.onclick = () => onFilterSelect('country', c.id);
     frag.appendChild(chip);
   }
-  sublistContainer.appendChild(frag);
-  // 3. Secondary Filter (Category / Quality)
+  sublistContainer.replaceChildren(frag);
+  sublistContainer._countriesRef = countries;
+  sublistContainer._countriesKey = countriesKey;
+  sublistContainer.scrollLeft = prevScroll;
+}
+// Update secondary filter trigger visibility and active badge state
+function updateSecondaryFilterButton(state) {
   const secWrap = document.getElementById('secondary-filter-wrap');
   const secBtn = document.getElementById('secondary-filter-btn');
+  if (!secWrap || !secBtn) return;
+  secWrap.style.display = 'flex';
+  const hasSecondary = state.secondaryFilters.country.length > 0 || state.secondaryFilters.category.length > 0 || state.secondaryFilters.quality.length > 0;
+  secBtn.classList.toggle('active', hasSecondary);
+}
+// Update secondary filter playlist option count labels in place without rebuilding the modal
+function updateSecondaryPlaylistOptionLabels(state, playlistScopes = []) {
+  const secPlaylistSelect = document.getElementById('secondary-filter-playlist-select');
+  if (!secPlaylistSelect || playlistScopes.length < 2) return;
+  const secMode = state.secondaryFilterType === 'quality' ? 'quality' : 'category';
+  const activeTokens = state.secondaryFilters[secMode] || [];
+  const options = secPlaylistSelect.options;
+  for (let i = 0; i < options.length; i++) {
+    const opt = options[i];
+    if (opt.value === 'all') {
+      const globalSelected = activeTokens.filter(t => !t.includes('::')).length;
+      opt.textContent = globalSelected > 0 ? `All (${globalSelected})` : 'All';
+    } else {
+      const scope = playlistScopes.find(s => s.id === opt.value);
+      if (!scope) continue;
+      const prefix = `${scope.id}::`;
+      const selectedInScope = activeTokens.filter(t => t.startsWith(prefix)).length;
+      opt.textContent = selectedInScope > 0 ? `${scope.name} (${selectedInScope})` : scope.name;
+    }
+  }
+}
+// Populate the secondary filter dialog dropdowns and selectable chips
+function renderSecondaryFilterModal(categories, qualities, state, onFilterSelect, playlistScopes = []) {
   const secGrid = document.getElementById('secondary-filter-grid');
-
-  if (secWrap && secBtn && secGrid) {
-    secWrap.style.display = 'flex';
-    secGrid.innerHTML = '';
-    secGrid.className = 'secondary-filter-grid';
-    const availableOptions = [
-      { val: 'category', label: 'Category' },
-      { val: 'quality', label: 'Quality' }
-    ];
-
-    let secMode = state.secondaryFilterType;
-    if (!secMode || !availableOptions.find(o => o.val === secMode)) {
-      secMode = availableOptions[0].val;
+  if (!secGrid) return;
+  updateSecondaryFilterButton(state);
+  if (!secGrid._chipClickBound) {
+    secGrid._chipClickBound = true;
+    secGrid.addEventListener('click', e => {
+      const chip = e.target.closest('.filter-chip[data-token]');
+      if (!chip || typeof secGrid._onFilterSelect !== 'function') return;
+      secGrid._onFilterSelect('toggle_secondary', chip.dataset.token, chip);
+    });
+  }
+  secGrid._onFilterSelect = onFilterSelect;
+  secGrid.className = 'secondary-filter-grid flex-mode';
+  const availableOptions = [
+    { val: 'category', label: 'Category' },
+    { val: 'quality', label: 'Quality' }
+  ];
+  let secMode = state.secondaryFilterType;
+  if (!secMode || !availableOptions.find(o => o.val === secMode)) {
+    secMode = availableOptions[0].val;
+  }
+  const secTypeSelect = document.getElementById('secondary-filter-type-select');
+  if (secTypeSelect) {
+    secTypeSelect.innerHTML = '';
+    for (const opt of availableOptions) {
+      const o = document.createElement('option');
+      o.value = opt.val;
+      o.textContent = opt.label;
+      if (opt.val === secMode) o.selected = true;
+      secTypeSelect.appendChild(o);
     }
-
-    const secTypeSelect = document.getElementById('secondary-filter-type-select');
-    if (secTypeSelect) {
-      secTypeSelect.innerHTML = '';
-
-      for (const opt of availableOptions) {
+    secTypeSelect.onchange = e => onFilterSelect('change_secondary_type', e.target.value);
+  }
+  const secPlaylistWrap = document.getElementById('secondary-filter-playlist-wrap');
+  const secPlaylistSelect = document.getElementById('secondary-filter-playlist-select');
+  const activeTokens = state.secondaryFilters[secMode] || [];
+  let activeScopeId = 'all';
+  if (secPlaylistWrap && secPlaylistSelect) {
+    if (playlistScopes.length >= 2) {
+      activeScopeId = state.secondaryPlaylist || 'all';
+      secPlaylistWrap.classList.remove('filter-hidden');
+      secPlaylistSelect.innerHTML = '';
+      const globalSelected = activeTokens.filter(t => !t.includes('::')).length;
+      const allOpt = document.createElement('option');
+      allOpt.value = 'all';
+      allOpt.textContent = globalSelected > 0 ? `All (${globalSelected})` : 'All';
+      if (activeScopeId === 'all') allOpt.selected = true;
+      secPlaylistSelect.appendChild(allOpt);
+      for (const scope of playlistScopes) {
+        const prefix = `${scope.id}::`;
+        const selectedInScope = activeTokens.filter(t => t.startsWith(prefix)).length;
         const o = document.createElement('option');
-        o.value = opt.val;
-        o.textContent = opt.label;
-        if (opt.val === secMode) o.selected = true;
-        secTypeSelect.appendChild(o);
+        o.value = scope.id;
+        o.textContent = selectedInScope > 0 ? `${scope.name} (${selectedInScope})` : scope.name;
+        if (activeScopeId === scope.id) o.selected = true;
+        secPlaylistSelect.appendChild(o);
       }
-
-      secTypeSelect.onchange = e => onFilterSelect('change_secondary_type', e.target.value);
+      secPlaylistSelect.onchange = e => onFilterSelect('change_secondary_playlist', e.target.value);
+    } else {
+      secPlaylistWrap.classList.add('filter-hidden');
+      secPlaylistSelect.innerHTML = '';
     }
-
-    const hasSecondary = state.secondaryFilters.country.length > 0 || state.secondaryFilters.category.length > 0 || state.secondaryFilters.quality.length > 0;
-    secBtn.classList.toggle('active', hasSecondary);
-
-    const df = document.createDocumentFragment();
-    secGrid.classList.remove('grid-mode', 'flex-mode');
-    secGrid.classList.add('flex-mode');
-
-    const secPlaylistWrap = document.getElementById('secondary-filter-playlist-wrap');
-    const secPlaylistSelect = document.getElementById('secondary-filter-playlist-select');
-    const activeTokens = state.secondaryFilters[secMode] || [];
-    let activeScopeId = 'all';
-
-    if (secPlaylistWrap && secPlaylistSelect) {
-      if (playlistScopes.length >= 2) {
-        activeScopeId = state.secondaryPlaylist || 'all';
-        secPlaylistWrap.classList.remove('filter-hidden');
-        secPlaylistSelect.innerHTML = '';
-
-        const globalSelected = activeTokens.filter(t => !t.includes('::')).length;
-        const allOpt = document.createElement('option');
-        allOpt.value = 'all';
-        allOpt.textContent = globalSelected > 0 ? `All (${globalSelected})` : 'All';
-        if (activeScopeId === 'all') allOpt.selected = true;
-        secPlaylistSelect.appendChild(allOpt);
-
-        for (const scope of playlistScopes) {
-          const prefix = `${scope.id}::`;
-          const selectedInScope = activeTokens.filter(t => t.startsWith(prefix)).length;
-          const o = document.createElement('option');
-          o.value = scope.id;
-          o.textContent = selectedInScope > 0 ? `${scope.name} (${selectedInScope})` : scope.name;
-          if (activeScopeId === scope.id) o.selected = true;
-          secPlaylistSelect.appendChild(o);
-        }
-
-        secPlaylistSelect.onchange = e => onFilterSelect('change_secondary_playlist', e.target.value);
-      } else {
-        secPlaylistWrap.classList.add('filter-hidden');
-        secPlaylistSelect.innerHTML = '';
-      }
-    }
-
-    const matchedScope = activeScopeId !== 'all' ? playlistScopes.find(s => s.id === activeScopeId) : null;
-    const visibleItems = secMode === 'category'
-      ? (matchedScope ? matchedScope.categories : categories)
-      : (matchedScope ? matchedScope.qualities : qualities);
-
-    for (const item of visibleItems) {
-      const token = activeScopeId !== 'all' ? `${activeScopeId}::${item.id}` : item.id;
-      const btn = document.createElement('button');
-      const isSelected = activeTokens.includes(token);
-      const label = secMode === 'category' ? item.label : item.id.toUpperCase();
-      btn.className = `filter-chip ${isSelected ? 'active' : ''}`;
-      btn.type = 'button';
-      btn.innerHTML = `${escHtml(label)} <span class="chip-count">${item.count}</span>`;
-      btn.onclick = () => onFilterSelect('toggle_secondary', token);
-      df.appendChild(btn);
-    }
-    secGrid.appendChild(df);
+  }
+  const matchedScope = activeScopeId !== 'all' ? playlistScopes.find(s => s.id === activeScopeId) : null;
+  const visibleItems = secMode === 'category'
+    ? (matchedScope ? matchedScope.categories : categories)
+    : (matchedScope ? matchedScope.qualities : qualities);
+  const activeTokenSet = new Set(activeTokens);
+  const df = document.createDocumentFragment();
+  for (const item of visibleItems) {
+    const token = activeScopeId !== 'all' ? `${activeScopeId}::${item.id}` : item.id;
+    const btn = document.createElement('button');
+    const isSelected = activeTokenSet.has(token);
+    const label = secMode === 'category' ? item.label : item.id.toUpperCase();
+    btn.className = `filter-chip ${isSelected ? 'active' : ''}`;
+    btn.type = 'button';
+    btn.dataset.token = token;
+    btn.innerHTML = `${escHtml(label)} <span class="chip-count">${item.count}</span>`;
+    df.appendChild(btn);
+  }
+  secGrid.replaceChildren(df);
+}
+// Render custom filter tabs, country chips, and open secondary filter dialog
+function renderFilterUI(modeContainer, sublistContainer, countries, categories, qualities, state, onFilterSelect, playlistScopes = [], options = {}) {
+  if (!modeContainer || !sublistContainer) return;
+  const modeBtns = modeContainer.querySelectorAll('.filter-mode-btn');
+  modeBtns.forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-mode') === state.filterMode);
+  });
+  renderCountryFilter(sublistContainer, countries, state, onFilterSelect, options);
+  updateSecondaryFilterButton(state);
+  const secDialog = document.getElementById('secondary-filter-dialog');
+  if (options.renderSecondaryModal === true || (options.renderSecondaryModal !== false && secDialog?.open)) {
+    renderSecondaryFilterModal(categories, qualities, state, onFilterSelect, playlistScopes);
   }
 }
 // Pagination
@@ -501,4 +606,4 @@ function escHtml(str) {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 }
-export { renderChannelGrid, renderFilterUI, renderPagination, updateStatsBar, showSkeletons, showErrorState, showToast, getInitials, escHtml, isSafeImageUrl };
+export { renderChannelGrid, renderFilterUI, renderCountryFilter, renderSecondaryFilterModal, updateSecondaryFilterButton, updateSecondaryPlaylistOptionLabels, renderPagination, updateStatsBar, showSkeletons, showErrorState, showToast, getInitials, escHtml, isSafeImageUrl, hasFailedLogo, markLogoFailed };

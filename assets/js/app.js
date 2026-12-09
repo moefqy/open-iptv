@@ -1,9 +1,9 @@
 // app.js — Home page entry point
 import { initTheme, toggleTheme } from './theme.js';
 import { getCategories, getCountries, getQualities, filterChannels, paginate } from './channels.js';
-import { getPlaylists, addPlaylist, updatePlaylist, deletePlaylist, fetchAndParseM3U, parseM3U, loadPlaylistChannels, saveLocalPlaylistContent } from './playlist.js';
-import { makeFavoriteKey, getFavorites, toggleFavorite, countPlaylistFavorites, removePlaylistFavorites } from './favorites.js';
-import { renderChannelGrid, renderFilterUI, renderPagination, updateStatsBar, showSkeletons, showErrorState, showToast, escHtml } from './ui.js';
+import { getPlaylists, addPlaylist, updatePlaylist, deletePlaylist, fetchAndParseM3U, parseM3U, loadPlaylistChannels, saveLocalPlaylistContent, saveParsedPlaylistCache, getCachedPlaylistIds, savePlayerHandoff } from './playlist.js';
+import { makeFavoriteKey, getFavorites, getFavoritesVersion, toggleFavorite, countPlaylistFavorites, removePlaylistFavorites } from './favorites.js';
+import { renderChannelGrid, renderFilterUI, renderCountryFilter, renderSecondaryFilterModal, updateSecondaryFilterButton, updateSecondaryPlaylistOptionLabels, renderPagination, updateStatsBar, showSkeletons, showErrorState, showToast, escHtml } from './ui.js';
 // App State
 const state = {
   filterMode: 'all',
@@ -74,9 +74,25 @@ const DOM = {
 };
 let playlistSourceMode = 'url';
 let selectedLocalFile = null;
-// Init
+let dataVersion = 0;
+let loadSeq = 0;
+let progressiveRenderRaf = 0;
+let loadingPlaylistIds = new Set();
+let modeDataCache = null;
+let filteredCache = null;
+let renderedPageItems = [];
+let secModalSnapshot = '';
+// Read cached user country synchronously from sessionStorage
+function readCachedUserCountry() {
+  try {
+    return sessionStorage.getItem('open-iptv-user-country') || null;
+  } catch {
+    return null;
+  }
+}
+// Fetch user country from sessionStorage or GeoJS without blocking startup
 async function fetchUserCountry() {
-  let uc = sessionStorage.getItem('open-iptv-user-country');
+  const uc = readCachedUserCountry();
   if (uc) return uc;
   try {
     const controller = new AbortController();
@@ -94,6 +110,7 @@ async function fetchUserCountry() {
   }
   return null;
 }
+// Initialize theme, cached location, UI bindings, and progressive playlist loading
 async function init() {
   // 1. Apply theme immediately
   initTheme();
@@ -101,32 +118,95 @@ async function init() {
   ['open-iptv-channels-cache', 'open-iptv-channels-v2', 'open-iptv-channel-store'].forEach(k => {
     localStorage.removeItem(k);
   });
-  // 3. Show skeletons while loading
-  showSkeletons(DOM.grid, 24);
-  // 3. Restore saved search/category from sessionStorage
+  // 3. Read cached country synchronously before first render
+  state.userCountry = readCachedUserCountry();
+  // 4. Show skeletons only when at least one playlist is saved
+  const savedPlaylists = getPlaylists();
+  if (savedPlaylists.length > 0) {
+    showSkeletons(DOM.grid, 24);
+  }
+  // 5. Restore saved search/category from sessionStorage
   restoreSession();
-  // 4. Wire up all event listeners
+  // 6. Wire up all event listeners
   bindEvents();
-  // 5. Update playlist modal state
+  // 7. Update playlist modal state
   refreshPlaylistModal();
-  // 6. Fetch user location in background (don't block channel loading)
-  fetchUserCountry().then(country => {
-    if (!country || country === state.userCountry) return;
-    state.userCountry = country;
-    if (state.allChannels.length > 0) {
-      state.countries = getCountries(state.userCountry, state.allChannels);
-      render();
-    }
-  });
-  // 7. Load channels immediately
+  // 8. Fetch user location in background and update only country chips when resolved
+  if (!state.userCountry) {
+    fetchUserCountry().then(country => {
+      if (!country || country === state.userCountry) return;
+      state.userCountry = country;
+      if (state.allChannels.length > 0) {
+        state.countries = getCountries(state.userCountry, state.allChannels);
+        modeDataCache = null;
+        if (!shouldWaitForActiveLoad()) {
+          const modeData = getModeData();
+          renderCountryFilter(DOM.filterSublist, modeData.countries, state, handleFilterSelect, { forceRebuild: true });
+        }
+      }
+    });
+  }
+  // 9. Load channels progressively
   await loadAndRender();
 }
-// Rebuild aggregated channels and filter lists
+// Stamp current playlist metadata onto parsed channel objects
+function stampPlaylistMetadata(channels, playlist) {
+  const name = playlist.name || 'Unnamed Playlist';
+  const slug = playlist.slug || playlist.id;
+  for (let i = 0; i < channels.length; i++) {
+    channels[i].playlistId = playlist.id;
+    channels[i].playlistSlug = slug;
+    channels[i].playlistName = name;
+  }
+}
+// Compare two channel lists to avoid redundant re-renders after background refresh
+function areChannelListsEqual(prev, next) {
+  if (prev === next) return true;
+  if (!prev || !next || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i];
+    const b = next[i];
+    if (a.id !== b.id || a.name !== b.name || a.url !== b.url || a.logo !== b.logo || a.country !== b.country || a.qualityMask !== b.qualityMask) {
+      return false;
+    }
+    if (a.categories.length !== b.categories.length) return false;
+    for (let j = 0; j < a.categories.length; j++) {
+      if (a.categories[j] !== b.categories[j]) return false;
+    }
+  }
+  return true;
+}
+// Rebuild aggregated channels in playlist order and invalidate derived caches
 function rebuildAggregatedState() {
-  state.allChannels = Object.values(state.customChannels).flat();
+  const chunks = [];
+  for (const p of getPlaylists()) {
+    const chs = state.customChannels[p.id];
+    if (chs && chs.length > 0) chunks.push(chs);
+  }
+  state.allChannels = chunks.length === 1 ? chunks[0] : chunks.flat();
   state.countries = getCountries(state.userCountry, state.allChannels);
   state.categories = getCategories(state.allChannels);
   state.qualities = getQualities(state.allChannels);
+  dataVersion++;
+  modeDataCache = null;
+  filteredCache = null;
+}
+// Keep skeletons visible while the currently selected view has no settled channels yet
+function shouldWaitForActiveLoad() {
+  if (loadingPlaylistIds.size === 0) return false;
+  if (state.filterMode.startsWith('playlist-')) {
+    return loadingPlaylistIds.has(state.filterMode);
+  }
+  return state.allChannels.length === 0;
+}
+// Coalesce rapid progressive playlist settlements into one render frame
+function scheduleProgressiveRender() {
+  if (progressiveRenderRaf) return;
+  progressiveRenderRaf = requestAnimationFrame(() => {
+    progressiveRenderRaf = 0;
+    if (shouldWaitForActiveLoad()) return;
+    render();
+  });
 }
 // Reset active filters and pagination
 function resetFilters() {
@@ -195,164 +275,294 @@ function handleSelectedLocalFile(file) {
     DOM.playlistName.value = file.name.replace(/\.(m3u8?|txt)$/i, '').slice(0, 30);
   }
 }
-// Load & Render (called on init and after state changes)
+// Load all saved playlists progressively without head-of-line blocking
 async function loadAndRender(forceReload = false) {
   try {
-    // Only re-fetch if we haven't loaded yet or forced
-    if (state.allChannels.length === 0 || forceReload) {
-      const playlists = getPlaylists();
-      state.customChannels = {};
+    if (state.allChannels.length > 0 && !forceReload) {
+      render();
+      return;
+    }
+    const seq = ++loadSeq;
+    const playlists = getPlaylists();
+    state.customChannels = {};
+    loadingPlaylistIds = new Set(playlists.map(p => p.id));
 
-      const promises = playlists.map(async p => {
-        try {
-          const chs = await loadPlaylistChannels(p);
-          chs.forEach(ch => {
-            ch.playlistId = p.id;
-            ch.playlistSlug = p.slug;
-            ch.playlistName = p.name || 'Unnamed Playlist';
-          });
-          state.customChannels[p.id] = chs;
-        } catch (e) {
-          console.warn(`Failed to load ${p.name}: ${e.message}`);
-          state.customChannels[p.id] = [];
+    if (playlists.length === 0) {
+      rebuildAggregatedState();
+      render();
+      return;
+    }
+
+    const cachedIds = forceReload ? new Set() : await getCachedPlaylistIds();
+    if (seq !== loadSeq) return;
+
+    const prioritized = playlists
+      .map((playlist, idx) => ({
+        playlist,
+        idx,
+        priority: playlist.id === state.filterMode
+          ? 0
+          : (playlist.source === 'local' || cachedIds.has(playlist.id)) ? 1 : 2,
+      }))
+      .sort((a, b) => a.priority - b.priority || a.idx - b.idx)
+      .map(entry => entry.playlist);
+
+    const tasks = prioritized.map(p => {
+      let loadedChannels = false;
+      return loadPlaylistChannels(p, {
+        forceRefresh: forceReload,
+        onRevalidate: freshChannels => {
+          if (seq !== loadSeq) return;
+          const latest = getPlaylists().find(pl => pl.id === p.id);
+          if (!latest || latest.source === 'local' || latest.url !== p.url) return;
+          stampPlaylistMetadata(freshChannels, latest);
+          if (areChannelListsEqual(state.customChannels[p.id], freshChannels)) return;
+          state.customChannels[p.id] = freshChannels;
+          rebuildAggregatedState();
+          scheduleProgressiveRender();
+        },
+      }).then(chs => {
+        if (seq !== loadSeq) return;
+        const latest = getPlaylists().find(pl => pl.id === p.id);
+        if (!latest) return;
+        stampPlaylistMetadata(chs, latest);
+        state.customChannels[p.id] = chs;
+        loadedChannels = chs.length > 0;
+      }).catch(e => {
+        if (seq !== loadSeq) return;
+        console.warn(`Failed to load ${p.name}: ${e.message}`);
+        if (!state.customChannels[p.id]) state.customChannels[p.id] = [];
+      }).finally(() => {
+        if (seq !== loadSeq) return;
+        loadingPlaylistIds.delete(p.id);
+        if (loadedChannels) {
+          rebuildAggregatedState();
+          scheduleProgressiveRender();
+        } else if (state.filterMode === p.id || (loadingPlaylistIds.size === 0 && state.allChannels.length === 0)) {
+          scheduleProgressiveRender();
         }
       });
+    });
 
-      await Promise.all(promises);
-      rebuildAggregatedState();
-    }
-    render();
+    await Promise.allSettled(tasks);
   } catch (err) {
     showErrorState(DOM.grid, err.message || 'Unknown error. Check your network connection.');
   }
 }
-// Build per-playlist category and quality scopes for secondary filter modal
+// Build per-playlist category and quality scopes only when multiple playlists exist
 function buildPlaylistScopes(getChannelsForPlaylist) {
-  return getPlaylists()
-    .map(p => {
-      const chs = getChannelsForPlaylist(p.id);
-      return { id: p.id, name: p.name || 'Unnamed Playlist', categories: getCategories(chs), qualities: getQualities(chs), count: chs.length };
-    })
-    .filter(s => s.count > 0);
+  const playlists = getPlaylists();
+  if (playlists.length < 2) return [];
+  const scopes = [];
+  for (const p of playlists) {
+    const chs = getChannelsForPlaylist(p.id);
+    if (chs.length > 0) {
+      scopes.push({
+        id: p.id,
+        name: p.name || 'Unnamed Playlist',
+        categories: getCategories(chs),
+        qualities: getQualities(chs),
+        count: chs.length,
+      });
+    }
+  }
+  return scopes;
 }
-// Render current state
-function render() {
-  let catFilter = state.category;
-  let cntFilter = state.country;
-  let qualFilter = state.quality;
-
-  if (state.secondaryFilters.country.length > 0) {
-    cntFilter = state.secondaryFilters.country;
-  }
-  if (state.secondaryFilters.category.length > 0) {
-    catFilter = state.secondaryFilters.category;
-  }
-  if (state.secondaryFilters.quality.length > 0) {
-    qualFilter = state.secondaryFilters.quality;
-  }
-
-  let filtered = [];
-  let displayCountries = state.countries;
-  let displayCategories = state.categories;
-  let displayQualities = state.qualities;
-  let playlistScopes = [];
-  const favSet = getFavorites();
+// Return memoized channel source and aggregations for the active filter mode
+function getModeData() {
   const isFavoritesMode = state.filterMode === 'favorites';
+  const key = `${dataVersion}|${state.filterMode}|${isFavoritesMode ? getFavoritesVersion() : 0}|${state.userCountry || ''}`;
+  if (modeDataCache && modeDataCache.key === key) return modeDataCache;
+
+  const favSet = getFavorites();
+  let sourceChannels;
+  let countries;
+  let categories;
+  let qualities;
   let hasAnyFavorites = false;
+  let customPlaylistName = null;
 
   if (isFavoritesMode) {
-    const rawFavorites = state.allChannels.filter(ch => ch.playlistId && favSet.has(makeFavoriteKey(ch.playlistId, ch.id)));
-    hasAnyFavorites = rawFavorites.length > 0;
-    filtered = filterChannels({ channelsList: rawFavorites, category: catFilter, country: cntFilter, quality: qualFilter, search: state.search });
-    displayCategories = getCategories(rawFavorites);
-    displayCountries = getCountries(state.userCountry, rawFavorites);
-    displayQualities = getQualities(rawFavorites);
-    playlistScopes = buildPlaylistScopes(id => rawFavorites.filter(ch => ch.playlistId === id));
-    state.customPlaylistName = null;
+    sourceChannels = state.allChannels.filter(ch => ch.playlistId && favSet.has(makeFavoriteKey(ch.playlistId, ch.id)));
+    hasAnyFavorites = sourceChannels.length > 0;
+    countries = getCountries(state.userCountry, sourceChannels);
+    categories = getCategories(sourceChannels);
+    qualities = getQualities(sourceChannels);
   } else if (state.filterMode.startsWith('playlist-')) {
-    const rawCustom = state.customChannels[state.filterMode] || [];
-
-    filtered = filterChannels({
-      channelsList: rawCustom,
-      category: catFilter,
-      country: cntFilter,
-      quality: qualFilter,
-      search: state.search
-    });
-
-    displayCategories = getCategories(rawCustom);
-    displayCountries = getCountries(state.userCountry, rawCustom);
-    displayQualities = getQualities(rawCustom);
-
-    const playlists = getPlaylists();
-    const p = playlists.find(p => p.id === state.filterMode);
-    state.customPlaylistName = p ? p.name : 'Unnamed Playlist';
+    sourceChannels = state.customChannels[state.filterMode] || [];
+    countries = getCountries(state.userCountry, sourceChannels);
+    categories = getCategories(sourceChannels);
+    qualities = getQualities(sourceChannels);
+    const p = getPlaylists().find(pl => pl.id === state.filterMode);
+    customPlaylistName = p ? p.name : 'Unnamed Playlist';
   } else {
-    filtered = filterChannels({ channelsList: state.allChannels, category: catFilter, country: cntFilter, quality: qualFilter, search: state.search });
-    playlistScopes = buildPlaylistScopes(id => state.customChannels[id] || []);
-    state.customPlaylistName = null;
+    sourceChannels = state.allChannels;
+    countries = state.countries;
+    categories = state.categories;
+    qualities = state.qualities;
   }
+
+  modeDataCache = {
+    key,
+    isFavoritesMode,
+    sourceChannels,
+    countries,
+    categories,
+    qualities,
+    hasAnyFavorites,
+    customPlaylistName,
+    playlistScopes: null,
+  };
+  filteredCache = null;
+  return modeDataCache;
+}
+// Lazily compute per-playlist filter scopes only when multiple playlists exist
+function getModePlaylistScopes(modeData) {
+  if (modeData.playlistScopes !== null) return modeData.playlistScopes;
+  const playlists = getPlaylists();
+  if (playlists.length < 2 || state.filterMode.startsWith('playlist-')) {
+    modeData.playlistScopes = [];
+    return modeData.playlistScopes;
+  }
+  if (modeData.isFavoritesMode) {
+    const byPlaylist = new Map();
+    for (let i = 0; i < modeData.sourceChannels.length; i++) {
+      const ch = modeData.sourceChannels[i];
+      let list = byPlaylist.get(ch.playlistId);
+      if (!list) {
+        list = [];
+        byPlaylist.set(ch.playlistId, list);
+      }
+      list.push(ch);
+    }
+    modeData.playlistScopes = buildPlaylistScopes(id => byPlaylist.get(id) || []);
+  } else {
+    modeData.playlistScopes = buildPlaylistScopes(id => state.customChannels[id] || []);
+  }
+  return modeData.playlistScopes;
+}
+// Return memoized filtered channel list for the active mode and filter state
+function getFilteredChannels(modeData) {
+  const cntFilter = state.secondaryFilters.country.length > 0 ? state.secondaryFilters.country : state.country;
+  const catFilter = state.secondaryFilters.category.length > 0 ? state.secondaryFilters.category : state.category;
+  const qualFilter = state.secondaryFilters.quality.length > 0 ? state.secondaryFilters.quality : state.quality;
+  const filterKey = `${modeData.key}|${JSON.stringify(cntFilter)}|${JSON.stringify(catFilter)}|${JSON.stringify(qualFilter)}|${state.search}`;
+  if (filteredCache && filteredCache.key === filterKey) return filteredCache.items;
+  const items = filterChannels({
+    channelsList: modeData.sourceChannels,
+    category: catFilter,
+    country: cntFilter,
+    quality: qualFilter,
+    search: state.search,
+  });
+  filteredCache = { key: filterKey, items };
+  return items;
+}
+// Serialize active secondary filters to detect whether modal changes require a grid render
+function getSecondaryFilterSignature() {
+  return JSON.stringify(state.secondaryFilters);
+}
+// Populate or refresh the secondary filter modal contents without rebuilding channel cards
+function openOrRefreshSecondaryModal() {
+  const modeData = getModeData();
+  const playlistScopes = getModePlaylistScopes(modeData);
   if (state.secondaryPlaylist !== 'all' && !playlistScopes.some(s => s.id === state.secondaryPlaylist)) {
     state.secondaryPlaylist = 'all';
   }
+  renderSecondaryFilterModal(modeData.categories, modeData.qualities, state, handleFilterSelect, playlistScopes);
+}
+// Handle country chip and secondary filter dialog selections with targeted updates
+function handleFilterSelect(type, val, chipEl = null) {
+  if (type === 'country') {
+    if (val === 'all') {
+      state.country = 'all';
+    } else {
+      let current = Array.isArray(state.country) ? state.country : [];
+      if (current.includes(val)) current = current.filter(x => x !== val);
+      else current.push(val);
+      state.country = current.length > 0 ? current : 'all';
+    }
+    state.category = 'all';
+    state.quality = 'all';
+    state.secondaryFilters = { country: [], category: [], quality: [] };
+    state.page = 1;
+    saveSession();
+    render({ filters: true, secondaryModal: false });
+    DOM.grid.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+  if (type === 'toggle_secondary') {
+    const secType = state.secondaryFilterType || 'category';
+    const list = state.secondaryFilters[secType];
+    const idx = list.indexOf(val);
+    let isNowActive;
+    if (idx !== -1) {
+      list.splice(idx, 1);
+      isNowActive = false;
+    } else {
+      list.push(val);
+      isNowActive = true;
+    }
+    saveSession();
+    if (chipEl) chipEl.classList.toggle('active', isNowActive);
+    updateSecondaryFilterButton(state);
+    updateSecondaryPlaylistOptionLabels(state, getModePlaylistScopes(getModeData()));
+    return;
+  }
+  if (type === 'change_secondary_type') {
+    state.secondaryFilterType = val;
+    saveSession();
+    openOrRefreshSecondaryModal();
+    return;
+  }
+  if (type === 'change_secondary_playlist') {
+    state.secondaryPlaylist = val;
+    saveSession();
+    openOrRefreshSecondaryModal();
+  }
+}
+// Render current state with targeted DOM updates for filters, grid, pagination, and stats
+function render(options = {}) {
+  const { filters = true, secondaryModal = Boolean(DOM.secDialog?.open), resetCountryScroll = false } = options;
+  const modeData = getModeData();
+  state.customPlaylistName = modeData.customPlaylistName;
+  const favSet = getFavorites();
+  const playlists = getPlaylists();
+  const hasPlaylists = playlists.length > 0;
+  if (playlists.length < 2) state.secondaryPlaylist = 'all';
+
+  const filtered = getFilteredChannels(modeData);
   const { items, totalPages, currentPage, total } = paginate(filtered, state.page, state.perPage);
-  // Render filters
-  renderFilterUI(
-    DOM.filterModes,
-    DOM.filterSublist,
-    displayCountries,
-    displayCategories,
-    displayQualities,
-    state,
-    (type, val) => {
-      if (type === 'country') {
-        if (val === 'all') {
-          state.country = 'all';
-        } else {
-          let current = Array.isArray(state.country) ? state.country : [];
-          if (current.includes(val)) current = current.filter(x => x !== val);
-          else current.push(val);
-          state.country = current.length > 0 ? current : 'all';
-        }
-        state.category = 'all';
-        state.quality = 'all';
-        state.secondaryFilters = { country: [], category: [], quality: [] };
-      } else if (type === 'toggle_secondary') {
-        const secType = state.secondaryFilterType || 'category';
-        if (state.secondaryFilters[secType].includes(val)) {
-          state.secondaryFilters[secType] = state.secondaryFilters[secType].filter(x => x !== val);
-        } else {
-          state.secondaryFilters[secType].push(val);
-        }
-      } else if (type === 'change_secondary_type') {
-        state.secondaryFilterType = val;
-        // Do not reset secondary filters when switching types
-      } else if (type === 'change_secondary_playlist') {
-        state.secondaryPlaylist = val;
-        saveSession();
-        render();
-        return;
-      }
-      state.page = 1;
-      saveSession();
-      render();
-      if (type !== 'toggle_secondary' && type !== 'change_secondary_type') {
-        DOM.grid.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
-    },
-    playlistScopes
-  );
-  // Render channel cards
-  const hasPlaylists = getPlaylists().length > 0;
+  renderedPageItems = items;
+
+  if (filters) {
+    const playlistScopes = secondaryModal ? getModePlaylistScopes(modeData) : [];
+    if (secondaryModal && state.secondaryPlaylist !== 'all' && !playlistScopes.some(s => s.id === state.secondaryPlaylist)) {
+      state.secondaryPlaylist = 'all';
+    }
+    renderFilterUI(
+      DOM.filterModes,
+      DOM.filterSublist,
+      modeData.countries,
+      modeData.categories,
+      modeData.qualities,
+      state,
+      handleFilterSelect,
+      playlistScopes,
+      { renderSecondaryModal: secondaryModal, resetScroll: resetCountryScroll }
+    );
+  } else if (secondaryModal) {
+    openOrRefreshSecondaryModal();
+  }
+
   renderChannelGrid(DOM.grid, items, state.customPlaylistName, hasPlaylists, {
     favorites: favSet,
-    showPlaylistLabel: isFavoritesMode,
-    isFavoritesMode,
-    hasAnyFavorites,
+    showPlaylistLabel: modeData.isFavoritesMode,
+    isFavoritesMode: modeData.isFavoritesMode,
+    hasAnyFavorites: modeData.hasAnyFavorites,
     onToggleFavorite: handleToggleFavorite,
   });
-  
-  // Wire up the tutorial button if it exists
+
   const tutorialBtn = document.getElementById('tutorial-add-btn');
   if (tutorialBtn) {
     tutorialBtn.onclick = () => {
@@ -360,14 +570,14 @@ function render() {
       DOM.playlistDialog?.showModal();
     };
   }
-  // Render pagination
-  renderPagination(DOM.pagination, totalPages, currentPage, (p) => {
+
+  renderPagination(DOM.pagination, totalPages, currentPage, p => {
     state.page = p;
     saveSession();
-    render();
+    render({ filters: false, secondaryModal: false });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   });
-  // Update stats bar
+
   const filtersBarWrap = document.querySelector('.filters-bar-wrap');
   if (DOM.statsText) {
     if (!hasPlaylists) {
@@ -378,7 +588,7 @@ function render() {
       DOM.statsText.parentElement.style.display = 'flex';
       DOM.pagination.style.display = '';
       if (filtersBarWrap) filtersBarWrap.style.display = '';
-      const playlistNames = Object.fromEntries(getPlaylists().map(p => [p.id, p.name || 'Unnamed Playlist']));
+      const playlistNames = Object.fromEntries(playlists.map(p => [p.id, p.name || 'Unnamed Playlist']));
       updateStatsBar(DOM.statsText, {
         total,
         page: currentPage,
@@ -393,7 +603,7 @@ function render() {
           state.search = '';
           state.page = 1;
           saveSession();
-          render();
+          render({ filters: false, secondaryModal: false });
         },
         onClearCountry: val => {
           if (val && Array.isArray(state.country)) {
@@ -404,7 +614,7 @@ function render() {
           }
           state.page = 1;
           saveSession();
-          render();
+          render({ filters: true, secondaryModal: false });
         },
         onClearSecondary: val => {
           state.secondaryFilters.country = state.secondaryFilters.country.filter(x => x !== val);
@@ -412,7 +622,8 @@ function render() {
           state.secondaryFilters.quality = state.secondaryFilters.quality.filter(x => x !== val);
           state.page = 1;
           saveSession();
-          render();
+          updateSecondaryFilterButton(state);
+          render({ filters: false, secondaryModal: false });
         }
       });
     }
@@ -437,8 +648,23 @@ function handleToggleFavorite(ch, btn) {
   const icon = btn.querySelector('i');
   if (icon) icon.className = `${active ? 'fa-solid' : 'fa-regular'} fa-heart`;
 }
-// Event Binding
+// Bind all interactive DOM events on the home page
 function bindEvents() {
+  // Channel card click handoff to sessionStorage for instant player startup
+  DOM.grid?.addEventListener('click', e => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    if (e.target.closest('.channel-card__fav-btn')) return;
+    const card = e.target.closest('.channel-card');
+    if (!card) return;
+    const channelId = card.dataset.channelId;
+    const playlistId = card.dataset.playlistId;
+    if (!channelId) return;
+    const ch = renderedPageItems.find(item => item.id === channelId && (!playlistId || item.playlistId === playlistId));
+    if (!ch) return;
+    const resolvedPlaylistId = ch.playlistId || playlistId;
+    const playlist = resolvedPlaylistId ? getPlaylists().find(p => p.id === resolvedPlaylistId) : null;
+    if (playlist) savePlayerHandoff(playlist, ch);
+  });
   // Filter modes
   DOM.filterModes.addEventListener('click', e => {
     const btn = e.target.closest('.filter-mode-btn');
@@ -449,12 +675,21 @@ function bindEvents() {
       state.filterMode = newMode;
       resetFilters();
       saveSession();
-      render();
+      if (shouldWaitForActiveLoad()) {
+        DOM.filterModes.querySelectorAll('.filter-mode-btn').forEach(b => {
+          b.classList.toggle('active', b.getAttribute('data-mode') === state.filterMode);
+        });
+        showSkeletons(DOM.grid, 24);
+      } else {
+        render({ filters: true, secondaryModal: false, resetCountryScroll: true });
+      }
     }
   });
   // Secondary Filter Modal Events
   if (DOM.secBtn && DOM.secDialog) {
     DOM.secBtn.addEventListener('click', () => {
+      secModalSnapshot = getSecondaryFilterSignature();
+      openOrRefreshSecondaryModal();
       DOM.secDialog.showModal();
     });
     DOM.secClose?.addEventListener('click', () => {
@@ -463,20 +698,39 @@ function bindEvents() {
     DOM.secClearBtn?.addEventListener('click', () => {
       state.secondaryFilters = { country: [], category: [], quality: [] };
       saveSession();
-      render();
+      const secGrid = document.getElementById('secondary-filter-grid');
+      secGrid?.querySelectorAll('.filter-chip.active').forEach(chip => chip.classList.remove('active'));
+      updateSecondaryFilterButton(state);
+      updateSecondaryPlaylistOptionLabels(state, getModePlaylistScopes(getModeData()));
     });
     DOM.secApplyBtn?.addEventListener('click', () => {
       DOM.secDialog.close();
     });
-    DOM.secDialog.addEventListener('click', (e) => {
+    DOM.secDialog.addEventListener('click', e => {
       if (e.target === DOM.secDialog) {
         DOM.secDialog.close();
       }
     });
+    DOM.secDialog.addEventListener('close', () => {
+      const nextSignature = getSecondaryFilterSignature();
+      if (nextSignature === secModalSnapshot) return;
+      secModalSnapshot = nextSignature;
+      state.page = 1;
+      saveSession();
+      updateSecondaryFilterButton(state);
+      render({ filters: false, secondaryModal: false });
+    });
   }
-  // Sync favorites UI if restored from browser back-forward cache
+  // Sync favorites UI if restored from browser back-forward cache or updated in another tab
   window.addEventListener('pageshow', e => {
-    if (e.persisted && state.allChannels.length > 0) render();
+    if (e.persisted && state.allChannels.length > 0) {
+      render({ filters: state.filterMode === 'favorites', secondaryModal: false });
+    }
+  });
+  window.addEventListener('storage', e => {
+    if ((e.key === 'open-iptv-favorites' || e.key === null) && state.allChannels.length > 0) {
+      render({ filters: state.filterMode === 'favorites', secondaryModal: false });
+    }
   });
   // Theme toggle
   DOM.themeToggle?.addEventListener('click', () => {
@@ -525,7 +779,7 @@ function bindEvents() {
       state.search = val;
       state.page = 1;
       saveSession();
-      render();
+      render({ filters: false, secondaryModal: false });
     }, 250);
   });
   // Search clear button
@@ -538,7 +792,7 @@ function bindEvents() {
     state.search = '';
     state.page = 1;
     saveSession();
-    render();
+    render({ filters: false, secondaryModal: false });
   });
   // Add Playlist button
   DOM.addPlaylistBtn?.addEventListener('click', () => {
@@ -616,22 +870,24 @@ function bindEvents() {
         };
         let targetId;
         if (id) {
-          if (rawText !== null) await saveLocalPlaylistContent(id, rawText);
-          updatePlaylist(id, name, localMeta);
+          let cached = false;
+          if (rawText !== null) {
+            await saveLocalPlaylistContent(id, rawText);
+            cached = await saveParsedPlaylistCache(id, parsedChannels, { source: 'local' });
+          }
+          updatePlaylist(id, name, localMeta, { keepParsedCache: cached });
           targetId = id;
         } else {
           targetId = addPlaylist(name, localMeta);
           createdNewId = targetId;
           await saveLocalPlaylistContent(targetId, rawText);
+          await saveParsedPlaylistCache(targetId, parsedChannels, { source: 'local' });
           createdNewId = null;
         }
 
         const savedPlaylist = getPlaylists().find(p => p.id === targetId);
-        parsedChannels.forEach(ch => {
-          ch.playlistId = targetId;
-          ch.playlistSlug = savedPlaylist?.slug || targetId;
-          ch.playlistName = savedPlaylist?.name || 'Unnamed Playlist';
-        });
+        if (savedPlaylist) stampPlaylistMetadata(parsedChannels, savedPlaylist);
+        loadingPlaylistIds.delete(targetId);
         state.customChannels[targetId] = parsedChannels;
         state.filterMode = targetId;
         selectedLocalFile = null;
@@ -642,7 +898,7 @@ function bindEvents() {
 
         DOM.playlistDialog?.close();
         refreshPlaylistModal();
-        render();
+        render({ filters: true, secondaryModal: false, resetCountryScroll: true });
         showToast(isLocalRenameOnly ? 'Playlist renamed' : `Local playlist saved (${parsedChannels.length} channels)`, 'success');
       } catch (e) {
         if (createdNewId) deletePlaylist(createdNewId);
@@ -681,18 +937,18 @@ function bindEvents() {
 
       let targetId;
       if (id) {
-        updatePlaylist(id, name, url);
+        updatePlaylist(id, name, url, { keepParsedCache: !isRenameOnly });
         targetId = id;
       } else {
         targetId = addPlaylist(name, url);
       }
+      if (!isRenameOnly) {
+        await saveParsedPlaylistCache(targetId, parsedChannels, { source: 'url', url });
+      }
 
       const savedPlaylist = getPlaylists().find(p => p.id === targetId);
-      parsedChannels.forEach(ch => {
-        ch.playlistId = targetId;
-        ch.playlistSlug = savedPlaylist?.slug || targetId;
-        ch.playlistName = savedPlaylist?.name || 'Unnamed Playlist';
-      });
+      if (savedPlaylist) stampPlaylistMetadata(parsedChannels, savedPlaylist);
+      loadingPlaylistIds.delete(targetId);
       state.customChannels[targetId] = parsedChannels;
       state.filterMode = targetId;
       resetFilters();
@@ -701,7 +957,7 @@ function bindEvents() {
 
       DOM.playlistDialog?.close();
       refreshPlaylistModal();
-      render();
+      render({ filters: true, secondaryModal: false, resetCountryScroll: true });
       showToast(isRenameOnly ? 'Playlist renamed' : `Playlist saved (${parsedChannels.length} channels)`, 'success');
     } catch (e) {
       const msg = e instanceof TypeError ? 'Could not fetch playlist (network or CORS error)' : (e.message || 'Unknown error');
@@ -755,6 +1011,7 @@ function bindEvents() {
         const favWord = favCount === 1 ? 'favorite channel' : 'favorite channels';
         if (!window.confirm(`"${pName}" has ${favCount} ${favWord}. Delete this playlist anyway?`)) return;
       }
+      loadingPlaylistIds.delete(id);
       deletePlaylist(id);
       removePlaylistFavorites(id);
       delete state.customChannels[id];

@@ -1,9 +1,9 @@
 // player.js — Dedicated player page logic
 import { initTheme, toggleTheme } from './theme.js';
-import { getInitials, escHtml, showToast, isSafeImageUrl } from './ui.js';
+import { getInitials, escHtml, showToast, isSafeImageUrl, hasFailedLogo, markLogoFailed } from './ui.js';
 import { formatCategory } from './channels.js';
-import { getPlaylists, loadPlaylistChannels } from './playlist.js';
-import { isFavorite, toggleFavorite, getFavorites, makeFavoriteKey } from './favorites.js';
+import { getPlaylists, loadPlaylistChannels, consumePlayerHandoff } from './playlist.js';
+import { isFavorite, toggleFavorite, getFavorites, getFavoritesVersion, makeFavoriteKey } from './favorites.js';
 import { createStreamController } from './stream-engine.js';
 // DOM References
 const $ = id => document.getElementById(id);
@@ -60,6 +60,7 @@ let currentChannel = null;
 let currentPlaylist = null;
 let currentPlaylistChannels = [];
 const playlistCache = new Map();
+const playlistLoadPromises = new Map();
 let drawerPlaylist = null;
 let drawerChannels = [];
 let drawerFiltered = [];
@@ -67,6 +68,11 @@ let drawerMode = 'all';
 let drawerQuery = '';
 let drawerOpen = false;
 let drawerRenderedRange = { start: -1, end: -1 };
+let drawerSpacerEl = null;
+let drawerWindowEl = null;
+let drawerSpacerHeight = -1;
+let drawerViewHeight = 0;
+let drawerFavCache = { playlistId: null, channelsRef: null, favVersion: -1, list: [] };
 let drawerLoadSeq = 0;
 let inPlayerNavDepth = 0;
 let isExtensionReady = false;
@@ -123,13 +129,41 @@ function findChannelBySlug(channels, channelSlug) {
   const legacySlug = name => (name || 'unknown').replace(/[^a-z0-9\s]/gi, '').trim().replace(/\s+/g, '_').toLowerCase();
   return channels.find(ch => ch.slug === channelSlug) || channels.find(ch => legacySlug(ch.name) === channelSlug) || null;
 }
-// Fetch or read and cache channels for a playlist in memory
+// Fetch, cache, and deduplicate playlist channel loads with background revalidation
 async function getPlaylistChannels(playlist) {
   if (!playlist || (playlist.source !== 'local' && !playlist.url)) return [];
   if (playlistCache.has(playlist.id)) return playlistCache.get(playlist.id);
-  const chs = await loadPlaylistChannels(playlist);
-  playlistCache.set(playlist.id, chs);
-  return chs;
+  if (playlistLoadPromises.has(playlist.id)) return playlistLoadPromises.get(playlist.id);
+  const promise = loadPlaylistChannels(playlist, {
+    onRevalidate: freshChannels => {
+      playlistCache.set(playlist.id, freshChannels);
+      applyHydratedPlaylistChannels(playlist, freshChannels, { isRevalidate: true });
+    },
+  }).then(chs => {
+    playlistCache.set(playlist.id, chs);
+    return chs;
+  }).finally(() => {
+    playlistLoadPromises.delete(playlist.id);
+  });
+  playlistLoadPromises.set(playlist.id, promise);
+  return promise;
+}
+// Update active slots, switcher controls, and open drawer when full playlist channels arrive
+function applyHydratedPlaylistChannels(playlist, channels, { isRevalidate = false } = {}) {
+  if (!playlist || !Array.isArray(channels)) return;
+  for (const slot of mvSlots) {
+    if (slot.playlist?.id === playlist.id) {
+      slot.channels = channels;
+    }
+  }
+  if (currentPlaylist?.id === playlist.id) {
+    currentPlaylistChannels = channels;
+    updateSwitcherControls();
+  }
+  if (drawerOpen && drawerPlaylist?.id === playlist.id) {
+    drawerChannels = channels;
+    refreshDrawerList({ scrollTo: isRevalidate ? 'keep' : 'active-or-keep' });
+  }
 }
 // Update visual state of the player header favorite button
 function updateFavoriteButton(active) {
@@ -160,7 +194,7 @@ function bindFavoriteButton() {
     const { active } = toggleFavorite(currentPlaylist.id, currentChannel.id);
     updateFavoriteButton(active);
     showToast(active ? 'Added to favorites' : 'Removed from favorites');
-    if (drawerOpen) refreshDrawerList(false);
+    if (drawerOpen) refreshDrawerList({ scrollTo: 'keep' });
   });
 }
 // Handle Back button with fallback to home when opened in a new tab or after in-player switches
@@ -487,14 +521,14 @@ function setMultiViewLayout(nextLayout) {
   syncFocusedMetadata(mvFocusedSlot);
 }
 // Load a chosen channel into a specific Multi-View slot (0..3)
-function assignChannelToSlot(slotIndex, channel, playlist, channels) {
+function assignChannelToSlot(slotIndex, channel, playlist, channels, options = {}) {
   if (slotIndex === 0) {
     mvSlots[0].channel = channel;
     mvSlots[0].playlist = playlist;
     mvSlots[0].channels = channels;
     mvSlots[0].status = 'loading';
     if (mvLayout === 1) {
-      loadChannelIntoPlayer(channel, playlist, channels, { pushHistory: true });
+      loadChannelIntoPlayer(channel, playlist, channels, { pushHistory: true, ...options });
       return;
     }
     mvSyncingAudio = true;
@@ -554,7 +588,7 @@ function expandSlotToSingle(slotIndex) {
   setMultiViewLayout(1);
 }
 // Switch active channel in-place without reloading the page
-function loadChannelIntoPlayer(channel, playlist, channels, { pushHistory = false } = {}) {
+function loadChannelIntoPlayer(channel, playlist, channels, { pushHistory = false, refreshDrawer = true } = {}) {
   mvSlots[0].channel = channel;
   mvSlots[0].playlist = playlist;
   mvSlots[0].channels = channels;
@@ -572,9 +606,9 @@ function loadChannelIntoPlayer(channel, playlist, channels, { pushHistory = fals
   syncFocusedMetadata(0);
   startPlayback(channel);
   syncMultiViewSlotUI();
-  if (drawerOpen) renderDrawerVirtualWindow(true);
+  if (drawerOpen && refreshDrawer) renderDrawerVirtualWindow(true);
 }
-// Align the visible drawer with the target slot playlist and scroll to active
+// Align the visible drawer with the target slot playlist and scroll to active in a single render
 function syncDrawerToCurrentPlaylist() {
   if (!drawerOpen) return;
   const targetSlot = mvLayout > 1 ? mvSlots[drawerTargetSlot] : mvSlots[0];
@@ -584,7 +618,8 @@ function syncDrawerToCurrentPlaylist() {
     drawerPlaylist = targetPlaylist;
     drawerChannels = targetChannels;
     populateDrawerPlaylistSelect();
-    refreshDrawerList(false);
+    refreshDrawerList({ scrollTo: 'active-or-keep' });
+    return;
   }
   scrollDrawerToActive();
 }
@@ -599,7 +634,7 @@ function stepChannel(delta) {
   const idx = list.findIndex(c => c.id === ch.id);
   if (idx === -1) return;
   const nextCh = list[(idx + delta + list.length) % list.length];
-  assignChannelToSlot(slotIdx, nextCh, pl, list);
+  assignChannelToSlot(slotIdx, nextCh, pl, list, { refreshDrawer: false });
   syncDrawerToCurrentPlaylist();
 }
 // Populate playlist header title or selector dropdown inside the drawer
@@ -627,6 +662,9 @@ function populateDrawerPlaylistSelect() {
 // Render a centered empty or loading state inside the drawer list
 function renderDrawerMessage(iconClass, text, isSpinner = false) {
   if (!DOM.drawerList) return;
+  drawerSpacerEl = null;
+  drawerWindowEl = null;
+  drawerSpacerHeight = -1;
   DOM.drawerList.innerHTML = '';
   const box = document.createElement('div');
   box.className = 'drawer-empty';
@@ -644,6 +682,43 @@ function renderDrawerMessage(iconClass, text, isSpinner = false) {
   msg.textContent = text;
   box.appendChild(msg);
   DOM.drawerList.appendChild(box);
+}
+// Create or reuse cached virtual list spacer and window elements
+function ensureDrawerVirtualNodes(listEl) {
+  if (drawerSpacerEl && drawerWindowEl && drawerSpacerEl.parentElement === listEl) {
+    return { spacer: drawerSpacerEl, windowEl: drawerWindowEl };
+  }
+  listEl.innerHTML = '';
+  drawerSpacerEl = document.createElement('div');
+  drawerSpacerEl.className = 'drawer-list-spacer';
+  drawerWindowEl = document.createElement('div');
+  drawerWindowEl.className = 'drawer-list-window';
+  drawerSpacerEl.appendChild(drawerWindowEl);
+  listEl.appendChild(drawerSpacerEl);
+  drawerSpacerHeight = -1;
+  return { spacer: drawerSpacerEl, windowEl: drawerWindowEl };
+}
+// Return cached favorite channels for the currently displayed drawer playlist
+function getDrawerFavChannels() {
+  const plId = drawerPlaylist?.id || null;
+  const ver = getFavoritesVersion();
+  if (drawerFavCache.playlistId === plId && drawerFavCache.channelsRef === drawerChannels && drawerFavCache.favVersion === ver) {
+    return drawerFavCache.list;
+  }
+  const favSet = getFavorites();
+  const list = plId ? drawerChannels.filter(ch => favSet.has(makeFavoriteKey(plId, ch.id))) : [];
+  drawerFavCache = { playlistId: plId, channelsRef: drawerChannels, favVersion: ver, list };
+  return list;
+}
+// Compute target scrollTop to center the active channel in the drawer viewport
+function getActiveDrawerScrollTop(viewH) {
+  const targetSlot = mvLayout > 1 ? mvSlots[drawerTargetSlot] : mvSlots[0];
+  const activeCh = targetSlot?.channel || currentChannel;
+  const activePl = targetSlot?.playlist || currentPlaylist;
+  if (drawerPlaylist?.id !== activePl?.id || !activeCh) return null;
+  const idx = drawerFiltered.findIndex(ch => ch.id === activeCh.id);
+  if (idx === -1) return null;
+  return Math.max(0, idx * DRAWER_ROW_H - viewH / 2 + DRAWER_ROW_H / 2);
 }
 // Build a single DOM row for the virtualized channel drawer
 function createDrawerRow(ch, index, favSet) {
@@ -665,15 +740,17 @@ function createDrawerRow(ch, index, favSet) {
   const initSpan = document.createElement('span');
   initSpan.className = 'drawer-item-initials';
   initSpan.textContent = initials;
-  if (isSafeImageUrl(ch.logo)) {
+  const safeLogo = isSafeImageUrl(ch.logo) && !hasFailedLogo(ch.logo) ? ch.logo.trim() : '';
+  if (safeLogo) {
     const img = document.createElement('img');
     img.className = 'drawer-item-logo';
-    img.src = ch.logo.trim();
+    img.src = safeLogo;
     img.alt = '';
     img.loading = 'lazy';
     img.decoding = 'async';
     initSpan.style.display = 'none';
     img.onerror = () => {
+      markLogoFailed(safeLogo);
       img.style.display = 'none';
       initSpan.style.display = 'flex';
     };
@@ -721,8 +798,8 @@ function createDrawerRow(ch, index, favSet) {
   }
   return btn;
 }
-// Render only the visible slice of drawer channels for smooth scrolling
-function renderDrawerVirtualWindow(force = false) {
+// Render only the visible slice of drawer channels without write-before-read thrashing
+function renderDrawerVirtualWindow(force = false, metrics = null) {
   const listEl = DOM.drawerList;
   if (!listEl) return;
   if (drawerFiltered.length === 0) {
@@ -736,24 +813,28 @@ function renderDrawerVirtualWindow(force = false) {
     return;
   }
 
-  let spacer = listEl.querySelector('.drawer-list-spacer');
-  let windowEl = listEl.querySelector('.drawer-list-window');
-  if (!spacer || !windowEl) {
-    listEl.innerHTML = '';
-    spacer = document.createElement('div');
-    spacer.className = 'drawer-list-spacer';
-    windowEl = document.createElement('div');
-    windowEl.className = 'drawer-list-window';
-    spacer.appendChild(windowEl);
-    listEl.appendChild(spacer);
+  let viewH = metrics?.viewH ?? drawerViewHeight;
+  if (!viewH) {
+    const measured = listEl.clientHeight;
+    viewH = measured || 600;
+    if (measured > 0) drawerViewHeight = measured;
   }
-
-  spacer.style.height = `${drawerFiltered.length * DRAWER_ROW_H}px`;
-  const viewH = listEl.clientHeight || 600;
-  const scrollTop = listEl.scrollTop;
+  const scrollTop = metrics?.scrollTop !== undefined ? metrics.scrollTop : listEl.scrollTop;
+  const totalHeight = drawerFiltered.length * DRAWER_ROW_H;
   const start = Math.max(0, Math.floor(scrollTop / DRAWER_ROW_H) - DRAWER_OVERSCAN);
   const end = Math.min(drawerFiltered.length, Math.ceil((scrollTop + viewH) / DRAWER_ROW_H) + DRAWER_OVERSCAN);
-  if (!force && start === drawerRenderedRange.start && end === drawerRenderedRange.end) return;
+  if (!force && drawerSpacerEl && drawerWindowEl && start === drawerRenderedRange.start && end === drawerRenderedRange.end && totalHeight === drawerSpacerHeight) {
+    return;
+  }
+
+  const { spacer, windowEl } = ensureDrawerVirtualNodes(listEl);
+  if (totalHeight !== drawerSpacerHeight) {
+    spacer.style.height = `${totalHeight}px`;
+    drawerSpacerHeight = totalHeight;
+  }
+  if (metrics?.applyScrollTop) {
+    listEl.scrollTop = scrollTop;
+  }
 
   drawerRenderedRange = { start, end };
   windowEl.style.transform = `translateY(${start * DRAWER_ROW_H}px)`;
@@ -764,12 +845,10 @@ function renderDrawerVirtualWindow(force = false) {
   }
   windowEl.replaceChildren(frag);
 }
-// Recompute drawer tabs, search filtering, and visible rows
-function refreshDrawerList(resetScroll = false) {
-  const favSet = getFavorites();
-  const favChannels = drawerPlaylist?.id
-    ? drawerChannels.filter(ch => favSet.has(makeFavoriteKey(drawerPlaylist.id, ch.id)))
-    : [];
+// Recompute drawer tabs, search filtering, target scroll position, and visible rows in one pass
+function refreshDrawerList(options = {}) {
+  const scrollTo = typeof options === 'boolean' ? (options ? 'top' : 'keep') : (options.scrollTo || 'keep');
+  const favChannels = getDrawerFavChannels();
   if (DOM.drawerAllCount) DOM.drawerAllCount.textContent = drawerChannels.length.toLocaleString();
   if (DOM.drawerFavCount) DOM.drawerFavCount.textContent = favChannels.length.toLocaleString();
   if (DOM.drawerTabAll) {
@@ -783,26 +862,53 @@ function refreshDrawerList(resetScroll = false) {
   const base = drawerMode === 'fav' ? favChannels : drawerChannels;
   const q = drawerQuery.trim().toLowerCase();
   drawerFiltered = q
-    ? base.filter(ch =>
-      (ch.searchName && ch.searchName.includes(q)) ||
-      (ch.country && ch.country.toLowerCase().includes(q)) ||
-      ch.categories.some(c => c.includes(q))
-    )
+    ? base.filter(ch => {
+      if (ch.searchIndex !== undefined) return ch.searchIndex.includes(q);
+      return (ch.searchName && ch.searchName.includes(q)) ||
+        (ch.country && ch.country.toLowerCase().includes(q)) ||
+        ch.categories.some(c => c.includes(q));
+    })
     : base;
   drawerRenderedRange = { start: -1, end: -1 };
-  if (resetScroll && DOM.drawerList) DOM.drawerList.scrollTop = 0;
-  renderDrawerVirtualWindow(true);
+  if (drawerFiltered.length === 0 || !DOM.drawerList) {
+    renderDrawerVirtualWindow(true);
+    return;
+  }
+
+  const measured = DOM.drawerList.clientHeight;
+  const viewH = measured || drawerViewHeight || 600;
+  if (measured > 0) drawerViewHeight = measured;
+  const currentScrollTop = scrollTo === 'keep' || scrollTo === 'active-or-keep' ? DOM.drawerList.scrollTop : 0;
+  let targetScrollTop = currentScrollTop;
+  if (scrollTo === 'top') {
+    targetScrollTop = 0;
+  } else if (scrollTo === 'active-or-top') {
+    const activeTop = getActiveDrawerScrollTop(viewH);
+    targetScrollTop = activeTop !== null ? activeTop : 0;
+  } else if (scrollTo === 'active-or-keep') {
+    const activeTop = getActiveDrawerScrollTop(viewH);
+    if (activeTop !== null) targetScrollTop = activeTop;
+  }
+  const maxScrollTop = Math.max(0, drawerFiltered.length * DRAWER_ROW_H - viewH);
+  targetScrollTop = Math.min(Math.max(0, targetScrollTop), maxScrollTop);
+
+  renderDrawerVirtualWindow(true, { viewH, scrollTop: targetScrollTop, applyScrollTop: scrollTo !== 'keep' });
 }
 // Scroll drawer list so the currently active channel for the target slot is centered
 function scrollDrawerToActive() {
-  const targetSlot = mvLayout > 1 ? mvSlots[drawerTargetSlot] : mvSlots[0];
-  const activeCh = targetSlot?.channel || currentChannel;
-  const activePl = targetSlot?.playlist || currentPlaylist;
-  if (!DOM.drawerList || drawerPlaylist?.id !== activePl?.id || !activeCh) return;
-  const idx = drawerFiltered.findIndex(ch => ch.id === activeCh.id);
-  if (idx === -1) return;
-  DOM.drawerList.scrollTop = Math.max(0, idx * DRAWER_ROW_H - (DOM.drawerList.clientHeight || 600) / 2 + DRAWER_ROW_H / 2);
-  renderDrawerVirtualWindow(true);
+  const listEl = DOM.drawerList;
+  if (!listEl || drawerFiltered.length === 0) return;
+  const measured = listEl.clientHeight;
+  const viewH = measured || drawerViewHeight || 600;
+  if (measured > 0) drawerViewHeight = measured;
+  const activeTop = getActiveDrawerScrollTop(viewH);
+  if (activeTop === null) {
+    renderDrawerVirtualWindow(true, { viewH, scrollTop: listEl.scrollTop, applyScrollTop: false });
+    return;
+  }
+  const maxScrollTop = Math.max(0, drawerFiltered.length * DRAWER_ROW_H - viewH);
+  const clampedTop = Math.min(Math.max(0, activeTop), maxScrollTop);
+  renderDrawerVirtualWindow(true, { viewH, scrollTop: clampedTop, applyScrollTop: true });
 }
 // Switch which playlist is displayed inside the channel drawer
 async function switchDrawerPlaylist(playlistId) {
@@ -812,8 +918,7 @@ async function switchDrawerPlaylist(playlistId) {
   drawerPlaylist = target;
   if (playlistCache.has(target.id)) {
     drawerChannels = playlistCache.get(target.id);
-    refreshDrawerList(true);
-    scrollDrawerToActive();
+    refreshDrawerList({ scrollTo: 'active-or-top' });
     return;
   }
   if (DOM.drawerAllCount) DOM.drawerAllCount.textContent = '...';
@@ -823,8 +928,7 @@ async function switchDrawerPlaylist(playlistId) {
     const chs = await getPlaylistChannels(target);
     if (seq !== drawerLoadSeq) return;
     drawerChannels = chs;
-    refreshDrawerList(true);
-    scrollDrawerToActive();
+    refreshDrawerList({ scrollTo: 'active-or-top' });
   } catch {
     if (seq !== drawerLoadSeq) return;
     drawerChannels = [];
@@ -834,7 +938,7 @@ async function switchDrawerPlaylist(playlistId) {
     renderDrawerMessage('fa-solid fa-circle-exclamation', 'Failed to load playlist.');
   }
 }
-// Open the slide-out channel switcher drawer for the specified slot
+// Open the slide-out channel switcher drawer for the specified slot without double-rendering
 function openDrawer(slotIndex = mvFocusedSlot) {
   if (!DOM.drawer || !DOM.drawerBackdrop) return;
   drawerOpen = true;
@@ -845,6 +949,8 @@ function openDrawer(slotIndex = mvFocusedSlot) {
   if (!drawerPlaylist || drawerPlaylist.id !== preferredPlaylist?.id) {
     drawerPlaylist = preferredPlaylist;
     drawerChannels = preferredChannels;
+  } else if (preferredPlaylist?.id && playlistCache.has(preferredPlaylist.id)) {
+    drawerChannels = playlistCache.get(preferredPlaylist.id);
   }
   if (DOM.drawerTargetBanner && DOM.drawerTargetLabel) {
     DOM.drawerTargetBanner.hidden = mvLayout <= 1;
@@ -858,12 +964,18 @@ function openDrawer(slotIndex = mvFocusedSlot) {
     DOM.openDrawerBtn.setAttribute('aria-pressed', 'true');
     DOM.openDrawerBtn.title = 'Close channel list';
   }
-  refreshDrawerList(false);
+  const isHydrating = Boolean(drawerPlaylist?.id && !playlistCache.has(drawerPlaylist.id) && playlistLoadPromises.has(drawerPlaylist.id));
+  if (isHydrating) {
+    if (DOM.drawerAllCount) DOM.drawerAllCount.textContent = '...';
+    if (DOM.drawerFavCount) DOM.drawerFavCount.textContent = '...';
+    renderDrawerMessage(null, 'Loading playlist...', true);
+  } else {
+    refreshDrawerList({ scrollTo: 'active-or-keep' });
+  }
   requestAnimationFrame(() => {
     if (!drawerOpen) return;
     DOM.drawerBackdrop.classList.add('open');
     DOM.drawer.classList.add('open');
-    scrollDrawerToActive();
   });
 }
 // Close the slide-out channel switcher drawer
@@ -932,14 +1044,12 @@ function bindSwitcherAndDrawer() {
   DOM.drawerTabAll?.addEventListener('click', () => {
     if (drawerMode === 'all') return;
     drawerMode = 'all';
-    refreshDrawerList(true);
-    scrollDrawerToActive();
+    refreshDrawerList({ scrollTo: 'active-or-top' });
   });
   DOM.drawerTabFav?.addEventListener('click', () => {
     if (drawerMode === 'fav') return;
     drawerMode = 'fav';
-    refreshDrawerList(true);
-    scrollDrawerToActive();
+    refreshDrawerList({ scrollTo: 'active-or-top' });
   });
   let searchTimer;
   DOM.drawerSearch?.addEventListener('input', e => {
@@ -948,7 +1058,7 @@ function bindSwitcherAndDrawer() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       drawerQuery = val;
-      refreshDrawerList(true);
+      refreshDrawerList({ scrollTo: 'top' });
     }, 120);
   });
   DOM.drawerSearchClear?.addEventListener('click', () => {
@@ -958,8 +1068,23 @@ function bindSwitcherAndDrawer() {
     }
     if (DOM.drawerSearchClear) DOM.drawerSearchClear.hidden = true;
     drawerQuery = '';
-    refreshDrawerList(true);
-    scrollDrawerToActive();
+    refreshDrawerList({ scrollTo: 'active-or-top' });
+  });
+  window.addEventListener('resize', () => {
+    drawerViewHeight = 0;
+    if (drawerOpen) renderDrawerVirtualWindow(false);
+  });
+  window.addEventListener('storage', e => {
+    if (e.key === 'open-iptv-favorites' || e.key === null) {
+      syncFavoriteButton();
+      if (drawerOpen) refreshDrawerList({ scrollTo: 'keep' });
+    }
+  });
+  window.addEventListener('pageshow', e => {
+    if (e.persisted) {
+      syncFavoriteButton();
+      if (drawerOpen) refreshDrawerList({ scrollTo: 'keep' });
+    }
   });
   let scrollRaf = 0;
   DOM.drawerList?.addEventListener('scroll', () => {
@@ -1001,13 +1126,13 @@ function bindSwitcherAndDrawer() {
           primaryController?.setMultiView(false);
           syncMultiViewToolbarUI();
         }
-        loadChannelIntoPlayer(ch, playlist, chs, { pushHistory: false });
+        loadChannelIntoPlayer(ch, playlist, chs, { pushHistory: false, refreshDrawer: false });
         syncDrawerToCurrentPlaylist();
       }
     } catch { /* ignore */ }
   });
 }
-// Init
+// Initialize player page with instant sessionStorage handoff and async playlist hydration
 async function init() {
   initTheme();
   bindBackButton();
@@ -1033,12 +1158,35 @@ async function init() {
     return;
   }
   const { isCustomRoute, playlistKey, channelSlug } = route;
+  const resolvedPlaylist = isCustomRoute ? findPlaylistByKey(playlistKey) : null;
+  const handoff = resolvedPlaylist ? consumePlayerHandoff(route, resolvedPlaylist) : null;
+  if (handoff) {
+    const channel = handoff.channel;
+    if (resolvedPlaylist.slug && (resolvedPlaylist.slug !== playlistKey || channel.slug !== channelSlug)) {
+      window.history.replaceState(null, '', `/watch/${encodeURIComponent(resolvedPlaylist.slug)}/${encodeURIComponent(channel.slug)}`);
+    }
+    loadChannelIntoPlayer(channel, resolvedPlaylist, [channel], { pushHistory: false });
+    if (resolvedPlaylist.url || resolvedPlaylist.source === 'local') {
+      if (DOM.openDrawerBtn) DOM.openDrawerBtn.hidden = false;
+      if (DOM.mvToggleBtn) DOM.mvToggleBtn.hidden = false;
+      getPlaylistChannels(resolvedPlaylist)
+        .then(fullChannels => {
+          applyHydratedPlaylistChannels(resolvedPlaylist, fullChannels);
+        })
+        .catch(err => {
+          console.warn('Background playlist hydration failed:', err?.message || err);
+          updateSwitcherControls();
+          if (drawerOpen && drawerPlaylist?.id === resolvedPlaylist.id) {
+            refreshDrawerList({ scrollTo: 'active-or-keep' });
+          }
+        });
+    }
+    return;
+  }
   showLoading();
   try {
     let allChannels = [];
-    let resolvedPlaylist = null;
     if (isCustomRoute) {
-      resolvedPlaylist = findPlaylistByKey(playlistKey);
       if (resolvedPlaylist && (resolvedPlaylist.url || resolvedPlaylist.source === 'local')) {
         allChannels = await getPlaylistChannels(resolvedPlaylist).catch(() => []);
       } else {
@@ -1146,7 +1294,7 @@ function renderEpg(res) {
 function populateHeader(ch) {
   if (DOM.headerName) DOM.headerName.textContent = ch.name;
 }
-// Populate Info Panel
+// Populate channel info panel metadata, logo fallback, badges, and stream URL
 function populateInfoPanel(ch) {
   const initials = getInitials(ch.name);
   
@@ -1187,10 +1335,12 @@ function populateInfoPanel(ch) {
     DOM.infoInitials.style.display = 'none';
     DOM.infoInitials.textContent = initials;
   }
-  if (isSafeImageUrl(ch.logo) && DOM.infoLogo) {
-    DOM.infoLogo.src = ch.logo.trim();
+  const safeLogo = isSafeImageUrl(ch.logo) && !hasFailedLogo(ch.logo) ? ch.logo.trim() : '';
+  if (safeLogo && DOM.infoLogo) {
+    DOM.infoLogo.src = safeLogo;
     DOM.infoLogo.alt = `${ch.name} logo`;
     DOM.infoLogo.onerror = function () {
+      markLogoFailed(safeLogo);
       this.classList.add('errored');
       if (DOM.infoInitials) {
         DOM.infoInitials.style.display = 'flex';
@@ -1198,7 +1348,10 @@ function populateInfoPanel(ch) {
       }
     };
   } else {
-    if (DOM.infoLogo) DOM.infoLogo.style.display = 'none';
+    if (DOM.infoLogo) {
+      DOM.infoLogo.removeAttribute('src');
+      DOM.infoLogo.style.display = 'none';
+    }
     if (DOM.infoInitials) {
       DOM.infoInitials.style.display = 'flex';
       DOM.infoInitials.textContent = initials;

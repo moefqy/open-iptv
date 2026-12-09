@@ -1,26 +1,57 @@
 // favorites.js — Local favorite channels storage
 
 const FAVORITES_KEY = 'open-iptv-favorites';
+let favoritesCache = null;
+let favoritesVersion = 0;
+
+// Invalidate in-memory favorites cache on cross-tab updates or bfcache restore
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', e => {
+    if (e.key === FAVORITES_KEY || e.key === null) {
+      favoritesCache = null;
+      favoritesVersion++;
+    }
+  });
+  window.addEventListener('pageshow', e => {
+    if (e.persisted) {
+      favoritesCache = null;
+      favoritesVersion++;
+    }
+  });
+}
+
+// Return the current favorites mutation version for dependent caches
+function getFavoritesVersion() {
+  return favoritesVersion;
+}
 
 // Build a unique favorite key scoped to playlist ID and channel ID
 function makeFavoriteKey(playlistId, channelId) {
   return `${playlistId}:${channelId}`;
 }
 
-// Load saved favorite keys from localStorage as a Set
+// Load saved favorite keys from localStorage as a cached Set
 function getFavorites() {
+  if (favoritesCache !== null) return favoritesCache;
   try {
     const raw = localStorage.getItem(FAVORITES_KEY);
-    if (!raw) return new Set();
+    if (!raw) {
+      favoritesCache = new Set();
+      return favoritesCache;
+    }
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? new Set(parsed.filter(k => typeof k === 'string')) : new Set();
+    favoritesCache = Array.isArray(parsed) ? new Set(parsed.filter(k => typeof k === 'string')) : new Set();
+    return favoritesCache;
   } catch {
-    return new Set();
+    favoritesCache = new Set();
+    return favoritesCache;
   }
 }
 
-// Save a Set of favorite keys to localStorage
+// Save a Set of favorite keys to localStorage and refresh the cache
 function saveFavorites(favSet) {
+  favoritesCache = favSet;
+  favoritesVersion++;
   localStorage.setItem(FAVORITES_KEY, JSON.stringify(Array.from(favSet)));
 }
 
@@ -73,4 +104,4 @@ function removePlaylistFavorites(playlistId) {
   return removed;
 }
 
-export { makeFavoriteKey, getFavorites, isFavorite, toggleFavorite, countPlaylistFavorites, removePlaylistFavorites };
+export { makeFavoriteKey, getFavorites, getFavoritesVersion, isFavorite, toggleFavorite, countPlaylistFavorites, removePlaylistFavorites };
