@@ -4,6 +4,7 @@ import { getInitials, escHtml, showToast, isSafeImageUrl } from './ui.js';
 import { formatCategory } from './channels.js';
 import { getPlaylists, loadPlaylistChannels } from './playlist.js';
 import { isFavorite, toggleFavorite, getFavorites, makeFavoriteKey } from './favorites.js';
+import { createStreamController } from './stream-engine.js';
 // DOM References
 const $ = id => document.getElementById(id);
 const DOM = {
@@ -80,10 +81,11 @@ let mvSyncingAudio = false;
 let drawerTargetSlot = 0;
 const mvSlots = [
   { index: 0, channel: null, playlist: null, channels: [] },
-  { index: 1, channel: null, playlist: null, channels: [], el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, hls: null, safariAbort: null },
-  { index: 2, channel: null, playlist: null, channels: [], el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, hls: null, safariAbort: null },
-  { index: 3, channel: null, playlist: null, channels: [], el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, hls: null, safariAbort: null },
+  { index: 1, channel: null, playlist: null, channels: [], el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, controller: null },
+  { index: 2, channel: null, playlist: null, channels: [], el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, controller: null },
+  { index: 3, channel: null, playlist: null, channels: [], el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, controller: null },
 ];
+let primaryController = null;
 // Detect Companion Extension when content.js signals ready
 window.addEventListener('message', event => {
   if (event.source !== window || !event.data) return;
@@ -267,49 +269,16 @@ function setFocusedSlot(slotIndex, { toggleMuteIfSame = false } = {}) {
   syncMultiViewSlotUI();
   syncFocusedMetadata(mvFocusedSlot);
 }
-// Stop playback and release HLS/iframe resources on primary Slot 0
+// Stop playback and release active stream engine resources on primary Slot 0
 function stopPrimaryPlayback() {
-  diagnoseRunId++;
+  primaryController?.stop();
   hideLoading();
   hideError();
-  if (DOM.video) {
-    DOM.video.pause();
-    DOM.video.removeAttribute('src');
-    DOM.video.load();
-  }
-  if (hlsInstance) {
-    hlsInstance.destroy();
-    hlsInstance = null;
-  }
-  if (safariAbortController) {
-    safariAbortController.abort();
-    safariAbortController = null;
-  }
-  if (DOM.iframe) {
-    DOM.iframe.style.display = 'none';
-    DOM.iframe.src = '';
-  }
 }
-// Stop playback and release HLS/iframe resources on a secondary slot
+// Stop playback and release active stream engine resources on a secondary slot
 function stopSecondarySlotPlayback(slot) {
   if (!slot) return;
-  if (slot.hls) {
-    slot.hls.destroy();
-    slot.hls = null;
-  }
-  if (slot.safariAbort) {
-    slot.safariAbort.abort();
-    slot.safariAbort = null;
-  }
-  if (slot.video) {
-    slot.video.pause();
-    slot.video.removeAttribute('src');
-    slot.video.load();
-  }
-  if (slot.iframe) {
-    slot.iframe.style.display = 'none';
-    slot.iframe.src = '';
-  }
+  slot.controller?.stop();
   slot.loadingEl?.classList.add('hidden');
   slot.errorEl?.classList.remove('visible');
 }
@@ -320,116 +289,12 @@ function showSecondarySlotError(slot, message, showRetry = true) {
   if (slot.errorDesc) slot.errorDesc.innerHTML = message;
   if (slot.retryBtn) slot.retryBtn.style.display = showRetry ? '' : 'none';
 }
-// Start lightweight HLS or embed playback inside a secondary Multi-View tile
+// Start playback inside a secondary Multi-View tile via unified stream engine
 function startSecondarySlotPlayback(slot) {
-  const channel = slot.channel;
-  const video = slot.video;
-  const iframe = slot.iframe;
-  if (!channel || !video) return;
-  stopSecondarySlotPlayback(slot);
-  slot.loadingEl?.classList.remove('hidden');
-  slot.errorEl?.classList.remove('visible');
-
-  let url = channel.url;
-  if (/^(?:rtsps?|rtp):\/\//i.test(url)) {
-    video.style.display = 'none';
-    showSecondarySlotError(slot, 'RTSP/RTP streams cannot play in web browsers.', false);
-    return;
-  }
-  if (isDashUrl(url)) {
-    video.style.display = 'none';
-    showSecondarySlotError(slot, 'MPEG-DASH (.mpd) streams are not supported here.', false);
-    return;
-  }
-  if (url.startsWith('http://') && url.includes('github.io')) {
-    url = url.replace(/^http:\/\//i, 'https://');
-  }
-
-  const twitchMatch = url.match(/twitch\.tv\/([a-zA-Z0-9_]+)/);
-  if (twitchMatch && iframe) {
-    video.style.display = 'none';
-    iframe.style.display = 'block';
-    iframe.src = `https://player.twitch.tv/?channel=${twitchMatch[1]}&parent=${window.location.hostname}&muted=${slot.index !== mvFocusedSlot}`;
-    slot.loadingEl?.classList.add('hidden');
-    return;
-  }
-  const ytMatch = url.match(/(?:youtube\.com|youtu\.be)/i);
-  if (ytMatch) {
-    video.style.display = 'none';
-    let embedUrl = null;
-    const videoIdMatch = url.match(/(?:watch\?v=|youtu\.be\/|embed\/)([a-zA-Z0-9_-]{11})/);
-    const channelIdMatch = url.match(/channel\/([a-zA-Z0-9_-]+)/);
-    const muteFlag = slot.index !== mvFocusedSlot ? 1 : 0;
-    if (videoIdMatch) embedUrl = `https://www.youtube.com/embed/${videoIdMatch[1]}?autoplay=1&mute=${muteFlag}`;
-    else if (channelIdMatch) embedUrl = `https://www.youtube.com/embed/live_stream?channel=${channelIdMatch[1]}&autoplay=1&mute=${muteFlag}`;
-    if (embedUrl && iframe) {
-      iframe.style.display = 'block';
-      iframe.src = embedUrl;
-      slot.loadingEl?.classList.add('hidden');
-    } else {
-      showSecondarySlotError(slot, 'This YouTube Live stream cannot be embedded.', false);
-    }
-    return;
-  }
-
-  video.style.display = 'block';
+  if (!slot?.channel || !slot.controller) return;
   mvSyncingAudio = true;
-  video.muted = slot.index !== mvFocusedSlot;
+  slot.controller.play(slot.channel, { muted: slot.index !== mvFocusedSlot });
   mvSyncingAudio = false;
-
-  if (window.Hls && Hls.isSupported()) {
-    const hls = new Hls({
-      enableWorker: false,
-      lowLatencyMode: true,
-      backBufferLength: 10,
-      maxBufferLength: 15,
-      maxMaxBufferLength: 30,
-      maxBufferSize: 20 * 1000 * 1000,
-      manifestLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 10000, timeoutRetry: null, errorRetry: null } },
-      playlistLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 10000, timeoutRetry: null, errorRetry: null } },
-    });
-    hls.loadSource(url);
-    hls.attachMedia(video);
-    hls.on(Hls.Events.MANIFEST_PARSED, () => {
-      slot.loadingEl?.classList.add('hidden');
-      video.play().catch(() => { });
-    });
-    let mediaRecoveryAttempted = false;
-    hls.on(Hls.Events.ERROR, (_, data) => {
-      if (!data.fatal) return;
-      const httpStatus = data.response?.code || 0;
-      if (data.type === Hls.ErrorTypes.MEDIA_ERROR && data.details !== Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR && !mediaRecoveryAttempted) {
-        mediaRecoveryAttempted = true;
-        hls.recoverMediaError();
-        return;
-      }
-      hls.destroy();
-      if (slot.hls === hls) slot.hls = null;
-      if (httpStatus > 0) {
-        showSecondarySlotError(slot, formatHttpError(httpStatus, data.details === Hls.ErrorDetails.KEY_LOAD_ERROR), true);
-      } else if (data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT || data.details === Hls.ErrorDetails.LEVEL_LOAD_TIMEOUT) {
-        showSecondarySlotError(slot, 'Connection timed out. Stream may be offline.', true);
-      } else if (data.type === Hls.ErrorTypes.KEY_SYSTEM_ERROR) {
-        showSecondarySlotError(slot, 'This stream is DRM-encrypted.', false);
-      } else {
-        showSecondarySlotError(slot, 'Stream unavailable or blocked by CORS.', true);
-      }
-    });
-    slot.hls = hls;
-  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-    slot.safariAbort = new AbortController();
-    const { signal } = slot.safariAbort;
-    video.src = url;
-    video.addEventListener('loadedmetadata', () => {
-      slot.loadingEl?.classList.add('hidden');
-      video.play().catch(() => { });
-    }, { once: true, signal });
-    video.addEventListener('error', () => {
-      showSecondarySlotError(slot, 'Stream could not be loaded.', true);
-    }, { once: true, signal });
-  } else {
-    showSecondarySlotError(slot, 'Your browser does not support HLS streaming.', false);
-  }
 }
 // Create and mount the tile DOM for a secondary Multi-View slot
 function ensureSecondarySlotDom(index) {
@@ -482,6 +347,19 @@ function ensureSecondarySlotDom(index) {
   slot.retryBtn = el.querySelector('.mv-retry-btn');
   slot.barEl = el.querySelector('.mv-tile-bar');
   slot.emptyEl = el.querySelector('.mv-empty-slot');
+  slot.controller = createStreamController({
+    video: slot.video,
+    iframe: slot.iframe,
+    isMultiView: true,
+    getExtensionReady: () => isExtensionReady,
+    onLoading: () => {
+      slot.loadingEl?.classList.remove('hidden');
+      slot.errorEl?.classList.remove('visible');
+    },
+    onReady: () => slot.loadingEl?.classList.add('hidden'),
+    onError: (msg, showRetry) => showSecondarySlotError(slot, msg, showRetry),
+    onErrorUpdate: msg => { if (slot.errorDesc) slot.errorDesc.innerHTML = msg; },
+  });
   slot.retryBtn?.addEventListener('click', () => {
     if (slot.channel) startSecondarySlotPlayback(slot);
   });
@@ -510,6 +388,7 @@ function destroySecondarySlot(index) {
   slot.retryBtn = null;
   slot.barEl = null;
   slot.emptyEl = null;
+  slot.controller = null;
 }
 // Sync Multi-View toolbar visibility and header toggle button state
 function syncMultiViewToolbarUI() {
@@ -579,9 +458,8 @@ function assignChannelToSlot(slotIndex, channel, playlist, channels) {
       loadChannelIntoPlayer(channel, playlist, channels, { pushHistory: true });
       return;
     }
-    startPlayback(channel);
     mvSyncingAudio = true;
-    if (DOM.video) DOM.video.muted = mvFocusedSlot !== 0;
+    startPlayback(channel, { muted: mvFocusedSlot !== 0 });
     mvSyncingAudio = false;
     if (!mvSlots[mvFocusedSlot]?.channel || mvFocusedSlot === 0) {
       setFocusedSlot(0);
@@ -1313,198 +1191,30 @@ function populateInfoPanel(ch) {
     DOM.infoStreamUrl.title = ch.url;
   }
 }
-// HLS Playback
-let hlsInstance = null;
-let safariAbortController = null;
-let diagnoseRunId = 0;
-// Check whether stream URL points to an MPEG-DASH (.mpd) manifest
-function isDashUrl(url) {
-  try {
-    return new URL(url).pathname.toLowerCase().endsWith('.mpd');
-  } catch {
-    return /\.mpd(\?|$|#)/i.test(url);
+// Lazily initialize and return the primary stream playback controller
+function getPrimaryController() {
+  if (!primaryController && DOM.video) {
+    primaryController = createStreamController({
+      video: DOM.video,
+      iframe: DOM.iframe,
+      isMultiView: false,
+      getExtensionReady: () => isExtensionReady,
+      onLoading: showLoading,
+      onReady: hideLoading,
+      onError: (msg, showRetry) => showPlayerError(msg, showRetry),
+      onErrorUpdate: msg => { if (DOM.errorDesc) DOM.errorDesc.innerHTML = msg; },
+      onToast: showToast,
+    });
   }
+  return primaryController;
 }
-// Start playback for the given channel
-function startPlayback(channel) {
-  const video = DOM.video;
-  const iframe = DOM.iframe;
-  if (!video) return;
-  diagnoseRunId++;
-  showLoading();
-  // Stop current media and destroy any existing HLS instance or Safari listeners
-  video.pause();
-  if (hlsInstance) {
-    hlsInstance.destroy();
-    hlsInstance = null;
-  }
-  if (safariAbortController) {
-    safariAbortController.abort();
-    safariAbortController = null;
-  }
-  if (iframe) {
-    iframe.style.display = 'none';
-    iframe.src = '';
-  }
-  let url = channel.url;
-
-  // Reject protocols/formats that browser HLS cannot play
-  if (/^(?:rtsps?|rtp):\/\//i.test(url)) {
-    video.style.display = 'none';
-    showPlayerError('RTSP/RTP streams cannot play in web browsers.<br><br>Copy the Stream URL below to open it in VLC or MPV.', false);
-    return;
-  }
-  if (isDashUrl(url)) {
-    video.style.display = 'none';
-    showPlayerError('MPEG-DASH (.mpd) streams are not supported by this HLS player.<br><br>Copy the Stream URL below to open it in VLC.', false);
-    return;
-  }
-
-  // Auto-upgrade insecure github.io URLs to https to avoid Mixed Content blocks
-  if (url.startsWith('http://') && url.includes('github.io')) {
-    url = url.replace(/^http:\/\//i, 'https://');
-  }
-  // Check for Twitch
-  const twitchMatch = url.match(/twitch\.tv\/([a-zA-Z0-9_]+)/);
-  if (twitchMatch) {
-    video.style.display = 'none';
-    video.pause();
-    if (iframe) {
-      iframe.style.display = 'block';
-      const hostname = window.location.hostname;
-      iframe.src = `https://player.twitch.tv/?channel=${twitchMatch[1]}&parent=${hostname}`;
-    }
-    hideLoading();
-    return;
-  }
-  // Check for YouTube
-  const ytMatch = url.match(/(?:youtube\.com|youtu\.be)/i);
-  if (ytMatch) {
-    video.style.display = 'none';
-    video.pause();
-    hideLoading();
-    let embedUrl = null;
-    // Try to extract standard VIDEO_ID
-    const videoIdMatch = url.match(/(?:watch\?v=|youtu\.be\/|embed\/)([a-zA-Z0-9_-]{11})/);
-    if (videoIdMatch) {
-      embedUrl = `https://www.youtube.com/embed/${videoIdMatch[1]}?autoplay=1`;
-    } else {
-      // Try to extract CHANNEL_ID for live streams
-      const channelIdMatch = url.match(/channel\/([a-zA-Z0-9_-]+)/);
-      if (channelIdMatch) {
-        embedUrl = `https://www.youtube.com/embed/live_stream?channel=${channelIdMatch[1]}&autoplay=1`;
-      }
-    }
-    if (embedUrl) {
-      if (iframe) {
-        iframe.style.display = 'block';
-        iframe.src = embedUrl;
-      }
-    } else {
-      // Handle-based (@username) or custom (/c/name) links cannot be embedded directly
-      if (iframe) iframe.style.display = 'none';
-      const extLink = /^https?:\/\//i.test(url)
-        ? `<br><br><a href="${escHtml(url)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="display:inline-flex; align-items:center; gap:8px; text-decoration:none;"><i class="fa-brands fa-youtube"></i> Watch on YouTube</a>`
-        : '';
-      showPlayerError(`This YouTube Live stream cannot be embedded directly.${extLink}`, false);
-    }
-    return;
-  }
-  // Fallback to video player
-  video.style.display = 'block';
-  // HLS.js supported
-  if (window.Hls && Hls.isSupported()) {
-    const hls = new Hls({
-      enableWorker: false, // Disabled so CORS extensions can intercept requests
-      lowLatencyMode: true,
-      backBufferLength: 30,
-      maxBufferLength: 30,
-      maxMaxBufferLength: 60,
-      maxBufferSize: 50 * 1000 * 1000, // 50 MB hard cap
-      manifestLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 10000, timeoutRetry: null, errorRetry: null } },
-      playlistLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 10000, timeoutRetry: null, errorRetry: null } },
-    });
-    hls.loadSource(url);
-    hls.attachMedia(video);
-    hls.on(Hls.Events.MANIFEST_PARSED, () => {
-      hideLoading();
-      video.play().catch(() => { });
-    });
-    let mediaRecoveryAttempted = false;
-    hls.on(Hls.Events.ERROR, (_, data) => {
-      if (!data.fatal) return;
-
-      const failedUrl = data.url || data.frag?.url || data.context?.url || url;
-      const httpStatus = data.response?.code || 0;
-
-      switch (data.type) {
-        case Hls.ErrorTypes.NETWORK_ERROR:
-          hls.destroy();
-          hlsInstance = null;
-          if (
-            data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
-            data.details === Hls.ErrorDetails.LEVEL_LOAD_TIMEOUT ||
-            data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT ||
-            data.details === Hls.ErrorDetails.KEY_LOAD_TIMEOUT
-          ) {
-            showPlayerError('Connection timed out.<br><br>This stream server is not responding and may be offline.', true);
-          } else if (data.details === Hls.ErrorDetails.LEVEL_EMPTY_ERROR) {
-            showPlayerError('This channel is currently off-air.<br><br>The playlist is online, but has no active video segments right now.', true);
-          } else if (data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR) {
-            showPlayerError('Invalid stream manifest.<br><br>The server returned an unsupported or non-HLS playlist.', true);
-          } else if (httpStatus > 0) {
-            showPlayerError(formatHttpError(httpStatus, data.details === Hls.ErrorDetails.KEY_LOAD_ERROR), true);
-          } else {
-            showPlayerError('Failed to load stream...', true);
-            diagnoseStream(failedUrl, data.details === Hls.ErrorDetails.KEY_LOAD_ERROR);
-          }
-          break;
-        case Hls.ErrorTypes.MEDIA_ERROR:
-          if (data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR) {
-            hls.destroy();
-            hlsInstance = null;
-            showPlayerError('Unsupported video/audio codec.<br><br>Your browser cannot decode this stream (commonly HEVC/H.265). Copy the Stream URL below to play in VLC.', false);
-          } else if (!mediaRecoveryAttempted) {
-            mediaRecoveryAttempted = true;
-            showToast('Media error, attempting to recover...');
-            hls.recoverMediaError();
-          } else {
-            hls.destroy();
-            hlsInstance = null;
-            showPlayerError('Stream format is not supported by your browser (for example HEVC/H.265 or a corrupted stream).', true);
-          }
-          break;
-        case Hls.ErrorTypes.KEY_SYSTEM_ERROR:
-          hls.destroy();
-          hlsInstance = null;
-          showPlayerError('This stream is DRM-encrypted.<br><br>Protected DRM streams cannot be played here.', false);
-          break;
-        default:
-          hls.destroy();
-          hlsInstance = null;
-          showPlayerError('The stream could not be loaded. It may be geo-restricted, offline, or the URL has expired.', true);
-      }
-    });
-    hlsInstance = hls;
-    // Safari native HLS support
-  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-    safariAbortController = new AbortController();
-    const { signal } = safariAbortController;
-    video.src = url;
-    video.addEventListener('loadedmetadata', () => {
-      hideLoading();
-      video.play().catch(() => { });
-    }, { once: true, signal });
-    video.addEventListener('error', () => {
-      showPlayerError('The stream could not be loaded...', true);
-      diagnoseStream(url);
-    }, { once: true, signal });
-  } else {
-    showPlayerError('Your browser does not support HLS streaming. Try Chrome, Firefox, or Safari.', false);
-  }
+// Start playback on primary Slot 0 via the unified stream engine
+function startPlayback(channel, options = {}) {
+  getPrimaryController()?.play(channel, options);
 }
 // Loading / Error Overlays
 let loadingTimeout;
+// Show primary video loading overlay with slow-stream hint
 function showLoading() {
   DOM.loadingOverlay?.classList.remove('hidden');
   hideError();
@@ -1516,106 +1226,19 @@ function showLoading() {
     }
   }, 10000);
 }
+// Hide primary video loading overlay
 function hideLoading() {
   DOM.loadingOverlay?.classList.add('hidden');
   clearTimeout(loadingTimeout);
 }
+// Display an error overlay on primary Slot 0
 function showPlayerError(message, showRetry = true) {
   hideLoading();
   if (DOM.errorOverlay) DOM.errorOverlay.classList.add('visible');
   if (DOM.errorDesc) DOM.errorDesc.innerHTML = message;
   if (DOM.retryBtn) DOM.retryBtn.style.display = showRetry ? '' : 'none';
 }
-// Format user-facing error message for an HTTP status code
-function formatHttpError(status, isKey = false) {
-  if (isKey) return `Stream Encryption Key Unavailable (HTTP ${status}).<br><br>This stream is encrypted or restricted and cannot be decrypted here.`;
-  switch (status) {
-    case 401:
-      return 'Stream Requires Authentication (401).<br><br>This channel needs login credentials or its stream token has expired.';
-    case 403:
-      return 'Stream Access Denied (403 Forbidden).<br><br>This channel may be geo-blocked, require specific Referer/User-Agent headers, or need premium access.';
-    case 404:
-      return 'Stream Not Found (404).<br><br>The channel has moved or is no longer broadcasting at this address.';
-    case 410:
-      return 'Stream Removed (410 Gone).<br><br>This stream link has expired or been permanently removed.';
-    case 429:
-      return 'Too Many Requests (429).<br><br>The stream server is rate-limiting connections. Wait a moment and retry.';
-    case 451:
-      return 'Stream Unavailable for Legal Reasons (451).<br><br>This channel is region-restricted in your location.';
-    default:
-      if (status >= 500 && status < 600) return `Stream Server Error (${status}).<br><br>The broadcaster's server is currently experiencing issues.`;
-      if (status >= 400) return `Stream Error (HTTP ${status}).<br><br>The server rejected the stream request.`;
-      return 'Stream format is unsupported, encrypted (DRM), or returned invalid stream data.';
-  }
-}
-// Probe stream URL headers via GET with timeout
-async function probeGetHeaders(url, options = {}, timeoutMs = 5000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, { ...options, method: 'GET', cache: 'no-store', signal: controller.signal });
-    response.body?.cancel().catch(() => { });
-    return response;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-// Diagnose why a stream failed to load
-async function diagnoseStream(url, isKey = false) {
-  if (!DOM.errorDesc) return;
-  const runId = ++diagnoseRunId;
-
-  // 0. Check Mixed Content (HTTPS page trying to load HTTP stream)
-  if (window.location.protocol === 'https:' && url.startsWith('http://')) {
-    DOM.errorDesc.innerHTML = 'Stream blocked by Mixed Content.<br><br>Browsers block insecure <code>http://</code> streams on HTTPS websites. Copy the Stream URL below to play in VLC.';
-    return;
-  }
-
-  DOM.errorDesc.innerHTML = 'Diagnosing stream...';
-
-  try {
-    // 1. Standard GET probe (more compatible than HEAD on IPTV servers)
-    const response = await probeGetHeaders(url, {}, 5000);
-    if (runId !== diagnoseRunId) return;
-
-    if (!response.ok) {
-      DOM.errorDesc.innerHTML = formatHttpError(response.status, isKey);
-      return;
-    }
-
-    // Server says 200 OK, yet HLS.js still failed.
-    DOM.errorDesc.innerHTML = isKey
-      ? 'Stream decryption failed.<br><br>This stream uses unsupported encryption or DRM.'
-      : 'Stream format is unsupported, encrypted (DRM), or returned invalid playlist data.';
-  } catch (err) {
-    if (runId !== diagnoseRunId) return;
-    if (err?.name === 'AbortError') {
-      DOM.errorDesc.innerHTML = 'Connection timed out.<br><br>This stream server is not responding and may be offline.';
-      return;
-    }
-    // 2. Standard fetch failed: either CORS block, non-CORS error page, or unreachable server.
-    try {
-      await probeGetHeaders(url, { mode: 'no-cors' }, 5000);
-      if (runId !== diagnoseRunId) return;
-
-      const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-      if (isExtensionReady) {
-        DOM.errorDesc.innerHTML = 'Stream blocked by CORS (or server returned an error without CORS headers).<br><br>Make sure CORS Bypass is turned <strong>ON</strong> in the Companion extension, then click Retry.';
-      } else if (isLocal) {
-        DOM.errorDesc.innerHTML = 'Stream blocked by browser security (CORS), or server returned an error without CORS headers.<br><br>Note: The Companion extension only runs on <code>iptv.moefqy.com</code>.';
-      } else {
-        DOM.errorDesc.innerHTML = 'Stream blocked by browser security (CORS), or server returned an error without CORS headers.<br><br><strong>Fix:</strong> Install and turn ON the Companion extension to play.';
-      }
-    } catch (deadErr) {
-      if (runId !== diagnoseRunId) return;
-      if (deadErr?.name === 'AbortError') {
-        DOM.errorDesc.innerHTML = 'Connection timed out.<br><br>This stream server is not responding and may be offline.';
-      } else {
-        DOM.errorDesc.innerHTML = 'Unable to reach this stream server.<br><br>The server may be offline, blocked by your network/ISP, or unreachable.';
-      }
-    }
-  }
-}
+// Hide primary video error overlay
 function hideError() {
   DOM.errorOverlay?.classList.remove('visible');
 }
