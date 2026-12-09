@@ -89,8 +89,14 @@
   color: var(--live-red);
   text-transform: uppercase;
   letter-spacing: 0.06em;
+  white-space: nowrap;
   margin-top: 0;
   transform: translateY(-1px);
+}
+
+.player-header-live[hidden],
+.player-header-meta-flex[hidden] {
+  display: none;
 }
 
 .player-header-live::before {
@@ -100,6 +106,33 @@
   border-radius: 50%;
   background: currentColor;
   animation: pulse-live 1.4s infinite;
+}
+
+.player-header-live.is-vod {
+  color: var(--primary);
+}
+
+.player-header-live.is-offline,
+.player-header-live.is-unavailable {
+  color: var(--text-muted);
+}
+
+.player-header-live.is-offline::before {
+  animation: none;
+}
+
+.player-header-live.is-vod::before,
+.player-header-live.is-unavailable::before {
+  display: none;
+}
+
+.player-header-live i {
+  font-size: 0.68rem;
+  line-height: 1;
+}
+
+.player-header-live.is-vod i {
+  font-size: 0.56rem;
 }
 
 @keyframes pulse-live {

@@ -36,44 +36,100 @@ async function probeGetHeaders(url, options = {}, timeoutMs = 5000) {
   }
 }
 
+// Classify an HTTP status code into an honest player status ('offline' or 'unavailable')
+function classifyHttpStatus(status, isKey = false) {
+  if (isKey) return 'unavailable';
+  if (status === 404 || status === 410 || (status >= 500 && status < 600)) return 'offline';
+  return 'unavailable';
+}
+
+// Check whether the user's browser currently reports no internet connection
+function isBrowserOffline() {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
 // Check whether an insecure HTTP stream is blocked on an HTTPS page
 function isMixedContentUrl(url) {
   return typeof window !== 'undefined' && window.location.protocol === 'https:' && /^http:\/\//i.test(url);
 }
 
-// Diagnose why a stream failed to load and return an HTML explanation
+// Diagnose why a stream failed to load and return an HTML explanation plus verified status
 async function diagnoseStreamFailure(url, { isKey = false, isExtensionReady = false } = {}) {
   if (isMixedContentUrl(url)) {
-    return 'Stream blocked by Mixed Content.<br><br>Browsers block insecure <code>http://</code> streams on HTTPS websites. Copy the Stream URL below to play in VLC.';
+    return {
+      message: 'Stream blocked by Mixed Content.<br><br>Browsers block insecure <code>http://</code> streams on HTTPS websites. Copy the Stream URL below to play in VLC.',
+      status: 'unavailable',
+    };
+  }
+  if (isBrowserOffline()) {
+    return {
+      message: 'No internet connection.<br><br>Check your network connection and click Retry.',
+      status: 'unavailable',
+    };
   }
 
   try {
     const response = await probeGetHeaders(url, {}, 5000);
-    if (!response.ok) return formatHttpError(response.status, isKey);
-    return isKey
-      ? 'Stream decryption failed.<br><br>This stream uses unsupported encryption or DRM.'
-      : 'Stream format is unsupported, encrypted (DRM), or returned invalid stream data.';
+    if (!response.ok) {
+      return { message: formatHttpError(response.status, isKey), status: classifyHttpStatus(response.status, isKey) };
+    }
+    return {
+      message: isKey
+        ? 'Stream decryption failed.<br><br>This stream uses unsupported encryption or DRM.'
+        : 'Stream format is unsupported, encrypted (DRM), or returned invalid stream data.',
+      status: 'unavailable',
+    };
   } catch (err) {
+    if (isBrowserOffline()) {
+      return {
+        message: 'No internet connection.<br><br>Check your network connection and click Retry.',
+        status: 'unavailable',
+      };
+    }
     if (err?.name === 'AbortError') {
-      return 'Connection timed out.<br><br>This stream server is not responding and may be offline.';
+      return {
+        message: 'Connection timed out.<br><br>This stream server is not responding and may be offline.',
+        status: 'offline',
+      };
     }
     try {
       await probeGetHeaders(url, { mode: 'no-cors' }, 5000);
-      const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+      const isLocal = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
       if (isExtensionReady) {
-        return 'Stream blocked by CORS (or server returned an error without CORS headers).<br><br>Make sure CORS Bypass is turned <strong>ON</strong> in the Companion extension, then click Retry.';
+        return {
+          message: 'Stream blocked by CORS (or server returned an error without CORS headers).<br><br>Make sure CORS Bypass is turned <strong>ON</strong> in the Companion extension, then click Retry.',
+          status: 'unavailable',
+        };
       }
       if (isLocal) {
-        return 'Stream blocked by browser security (CORS), or server returned an error without CORS headers.<br><br>Note: The Companion extension only runs on <code>iptv.moefqy.com</code>.';
+        return {
+          message: 'Stream blocked by browser security (CORS), or server returned an error without CORS headers.<br><br>Note: The Companion extension only runs on <code>iptv.moefqy.com</code>.',
+          status: 'unavailable',
+        };
       }
-      return 'Stream blocked by browser security (CORS), or server returned an error without CORS headers.<br><br><strong>Fix:</strong> Install and turn ON the Companion extension to play.';
+      return {
+        message: 'Stream blocked by browser security (CORS), or server returned an error without CORS headers.<br><br><strong>Fix:</strong> Install and turn ON the Companion extension to play.',
+        status: 'unavailable',
+      };
     } catch (deadErr) {
-      if (deadErr?.name === 'AbortError') {
-        return 'Connection timed out.<br><br>This stream server is not responding and may be offline.';
+      if (isBrowserOffline()) {
+        return {
+          message: 'No internet connection.<br><br>Check your network connection and click Retry.',
+          status: 'unavailable',
+        };
       }
-      return 'Unable to reach this stream server.<br><br>The server may be offline, blocked by your network/ISP, or unreachable.';
+      if (deadErr?.name === 'AbortError') {
+        return {
+          message: 'Connection timed out.<br><br>This stream server is not responding and may be offline.',
+          status: 'offline',
+        };
+      }
+      return {
+        message: 'Unable to reach this stream server.<br><br>The server may be offline, blocked by your network/ISP, or unreachable.',
+        status: 'offline',
+      };
     }
   }
 }
 
-export { formatHttpError, probeGetHeaders, isMixedContentUrl, diagnoseStreamFailure };
+export { formatHttpError, classifyHttpStatus, probeGetHeaders, isBrowserOffline, isMixedContentUrl, diagnoseStreamFailure };

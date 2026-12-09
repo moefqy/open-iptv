@@ -1,6 +1,6 @@
 // stream-engine.js — Unified stream playback controller (HLS, MPEG-DASH, MPEG-TS, Direct, Embeds)
 import { escHtml } from './ui.js';
-import { formatHttpError, isMixedContentUrl, diagnoseStreamFailure } from './stream-diagnostics.js';
+import { formatHttpError, classifyHttpStatus, isBrowserOffline, isMixedContentUrl, diagnoseStreamFailure } from './stream-diagnostics.js';
 
 const MPEGTS_CDN = 'https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js';
 const DASH_CDN = 'https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js';
@@ -43,7 +43,7 @@ function detectStreamType(url) {
   const pathname = getUrlPathname(url);
   if (pathname.endsWith('.mpd') || /[?&]format=mpd\b/i.test(url)) return 'dash';
   if (pathname.endsWith('.ts') || pathname.endsWith('.m2ts') || pathname.endsWith('.flv')) return 'mpegts';
-  if (/\.(mp4|webm|ogv|mov|m4v)$/.test(pathname)) return 'direct';
+  if (/\.(mp4|webm|ogv|mov|m4v|mkv)$/.test(pathname)) return 'direct';
   return 'hls';
 }
 
@@ -55,31 +55,53 @@ function normalizeStreamUrl(url) {
   return url;
 }
 
+// Classify native HTML5 video duration and seekable range into 'live' or 'vod'
+function classifyMediaDuration(video, { allowUnknownLive = false } = {}) {
+  const d = video?.duration;
+  if (d === Infinity) return 'live';
+  if (Number.isFinite(d) && d > 0) {
+    if (video.seekable?.length > 0 && video.seekable.start(0) > 1) return 'live';
+    return 'vod';
+  }
+  return allowUnknownLive ? 'live' : null;
+}
+
 // Build a unified playback controller bound to one <video> and <iframe> pair
-function createStreamController({ video, iframe, isMultiView = false, getExtensionReady = () => false, onLoading, onReady, onError, onErrorUpdate, onToast }) {
+function createStreamController({ video, iframe, isMultiView = false, getExtensionReady = () => false, onLoading, onReady, onStatusChange, onError, onErrorUpdate, onToast }) {
   let hlsInstance = null;
   let dashInstance = null;
   let mpegtsInstance = null;
   let mediaAbort = null;
   let connectTimer = null;
   let runId = 0;
+  let lastStatus = null;
+
+  // Emit a deduplicated runtime playback status change for the active run
+  function emitStatus(currentRunId, status) {
+    if (currentRunId !== runId || status === lastStatus) return;
+    lastStatus = status;
+    onStatusChange?.(status);
+  }
 
   // Report an error and optionally run async diagnostics to refine the cause
-  function reportFailure(currentRunId, initialMsg, showRetry, diagUrl = null, isKey = false) {
+  function reportFailure(currentRunId, initialMsg, showRetry, { diagUrl = null, isKey = false, status = 'unavailable' } = {}) {
     if (currentRunId !== runId) return;
+    emitStatus(currentRunId, diagUrl ? 'loading' : status);
     onError?.(initialMsg, showRetry);
     if (!diagUrl) return;
     if (onErrorUpdate) onErrorUpdate('Diagnosing stream...');
-    diagnoseStreamFailure(diagUrl, { isKey, isExtensionReady: getExtensionReady() }).then(msg => {
+    diagnoseStreamFailure(diagUrl, { isKey, isExtensionReady: getExtensionReady() }).then(result => {
       if (currentRunId !== runId) return;
-      if (onErrorUpdate) onErrorUpdate(msg);
-      else onError?.(msg, showRetry);
+      emitStatus(currentRunId, result.status);
+      if (onErrorUpdate) onErrorUpdate(result.message);
+      else onError?.(result.message, showRetry);
     });
   }
 
   // Release all active playback engines, media listeners, and timers
   function stop() {
     runId++;
+    lastStatus = null;
     clearTimeout(connectTimer);
     connectTimer = null;
     if (mediaAbort) {
@@ -146,14 +168,37 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
 
     mediaAbort = new AbortController();
     const { signal } = mediaAbort;
+    let detectedType = null;
+    let mediaPlayable = false;
+    const syncDashStatus = () => {
+      if (currentRunId !== runId || !mediaPlayable) return;
+      if (!detectedType && typeof player.isDynamic === 'function') {
+        detectedType = player.isDynamic() ? 'live' : 'vod';
+      }
+      if (detectedType) emitStatus(currentRunId, detectedType);
+    };
     const markReady = () => {
       if (currentRunId !== runId) return;
       clearTimeout(connectTimer);
+      mediaPlayable = true;
       onReady?.();
+      syncDashStatus();
     };
     video.addEventListener('playing', markReady, { once: true, signal });
     video.addEventListener('canplay', markReady, { once: true, signal });
     player.on(window.dashjs.MediaPlayer.events.CAN_PLAY, markReady);
+    player.on(window.dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => {
+      if (currentRunId !== runId) return;
+      detectedType = player.isDynamic?.() ? 'live' : 'vod';
+      syncDashStatus();
+    });
+    if (window.dashjs.MediaPlayer.events.DYNAMIC_TO_STATIC) {
+      player.on(window.dashjs.MediaPlayer.events.DYNAMIC_TO_STATIC, () => {
+        if (currentRunId !== runId) return;
+        detectedType = 'vod';
+        syncDashStatus();
+      });
+    }
 
     player.on(window.dashjs.MediaPlayer.events.ERROR, evt => {
       if (currentRunId !== runId) return;
@@ -172,9 +217,9 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
       } else if (/mediasource|capability|codec/i.test(errType)) {
         reportFailure(currentRunId, 'Unsupported DASH video/audio codec.<br><br>Your browser cannot decode this stream. Copy the Stream URL below to play in VLC.', false);
       } else if (status > 0) {
-        reportFailure(currentRunId, formatHttpError(status, false), true);
+        reportFailure(currentRunId, formatHttpError(status, false), true, { status: classifyHttpStatus(status, false) });
       } else {
-        reportFailure(currentRunId, 'Failed to load DASH stream...', true, failedUrl, false);
+        reportFailure(currentRunId, 'Failed to load DASH stream...', true, { diagUrl: failedUrl, isKey: false });
       }
     });
 
@@ -186,7 +231,7 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
       if (video.readyState < 2) {
         try { player.reset(); } catch { /* ignore */ }
         dashInstance = null;
-        reportFailure(currentRunId, 'Connection timed out.<br><br>This DASH stream server is not responding and may be offline.', true);
+        reportFailure(currentRunId, 'Connection timed out.<br><br>This DASH stream server is not responding and may be offline.', true, { status: isBrowserOffline() ? 'unavailable' : 'offline' });
       }
     }, 12000);
   }
@@ -235,6 +280,7 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
       if (currentRunId !== runId) return;
       clearTimeout(connectTimer);
       onReady?.();
+      emitStatus(currentRunId, 'live');
     };
     video.addEventListener('playing', markReady, { once: true, signal });
     video.addEventListener('loadeddata', markReady, { once: true, signal });
@@ -253,13 +299,13 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
       if (mpegtsInstance === player) mpegtsInstance = null;
 
       if (status >= 400) {
-        reportFailure(currentRunId, formatHttpError(status, false), true);
+        reportFailure(currentRunId, formatHttpError(status, false), true, { status: classifyHttpStatus(status, false) });
       } else if (errorType === 'MediaError') {
         reportFailure(currentRunId, 'Unsupported MPEG-TS video/audio codec (for example HEVC/H.265 or AC3).<br><br>Copy the Stream URL below to play in VLC.', false);
       } else if (isFallback) {
-        reportFailure(currentRunId, 'Invalid stream manifest or unsupported stream format.<br><br>Copy the Stream URL below to test in VLC.', true, url, false);
+        reportFailure(currentRunId, 'Invalid stream manifest or unsupported stream format.<br><br>Copy the Stream URL below to test in VLC.', true, { diagUrl: url, isKey: false });
       } else {
-        reportFailure(currentRunId, 'Failed to load MPEG-TS stream...', true, url, false);
+        reportFailure(currentRunId, 'Failed to load MPEG-TS stream...', true, { diagUrl: url, isKey: false });
       }
     });
 
@@ -278,7 +324,7 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
           player.destroy();
         } catch { /* ignore */ }
         mpegtsInstance = null;
-        reportFailure(currentRunId, 'Connection timed out.<br><br>This MPEG-TS stream server is not responding and may be offline.', true);
+        reportFailure(currentRunId, 'Connection timed out.<br><br>This MPEG-TS stream server is not responding and may be offline.', true, { status: isBrowserOffline() ? 'unavailable' : 'offline' });
       }
     }, 12000);
   }
@@ -291,16 +337,27 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
     }
     mediaAbort = new AbortController();
     const { signal } = mediaAbort;
+    let mediaReady = false;
+    const syncDirectStatus = (allowUnknownLive = false) => {
+      if (currentRunId !== runId || !mediaReady) return;
+      const detected = classifyMediaDuration(video, { allowUnknownLive });
+      if (detected) emitStatus(currentRunId, detected);
+    };
     video.style.display = 'block';
     if (typeof muted === 'boolean') video.muted = muted;
     video.src = url;
     video.addEventListener('loadedmetadata', () => {
       if (currentRunId !== runId) return;
+      mediaReady = true;
       onReady?.();
+      syncDirectStatus(false);
       video.play().catch(() => { });
     }, { once: true, signal });
+    video.addEventListener('canplay', () => syncDirectStatus(true), { once: true, signal });
+    video.addEventListener('playing', () => syncDirectStatus(true), { once: true, signal });
+    video.addEventListener('durationchange', () => syncDirectStatus(false), { signal });
     video.addEventListener('error', () => {
-      reportFailure(currentRunId, 'Failed to load video stream...', true, url, false);
+      reportFailure(currentRunId, 'Failed to load video stream...', true, { diagUrl: url, isKey: false });
     }, { once: true, signal });
   }
 
@@ -314,6 +371,8 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
     if (typeof muted === 'boolean') video.muted = muted;
 
     if (window.Hls && Hls.isSupported()) {
+      mediaAbort = new AbortController();
+      const { signal } = mediaAbort;
       const hls = new Hls({
         enableWorker: false, // Disabled so CORS extensions can intercept requests
         lowLatencyMode: true,
@@ -324,6 +383,17 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
         manifestLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 10000, timeoutRetry: null, errorRetry: null } },
         playlistLoadPolicy: { default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 10000, timeoutRetry: null, errorRetry: null } },
       });
+      let detectedType = null;
+      let mediaPlayable = false;
+      const syncHlsStatus = () => {
+        if (currentRunId !== runId || !mediaPlayable || !detectedType) return;
+        emitStatus(currentRunId, detectedType);
+      };
+      const markPlayable = () => {
+        if (currentRunId !== runId) return;
+        mediaPlayable = true;
+        syncHlsStatus();
+      };
       hls.loadSource(url);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -331,6 +401,16 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
         onReady?.();
         video.play().catch(() => { });
       });
+      hls.on(Hls.Events.LEVEL_LOADED, (_, data) => {
+        if (currentRunId !== runId) return;
+        const details = data?.details;
+        if (!details) return;
+        detectedType = details.live && details.type !== 'VOD' ? 'live' : 'vod';
+        syncHlsStatus();
+      });
+      hls.on(Hls.Events.FRAG_BUFFERED, markPlayable);
+      video.addEventListener('playing', markPlayable, { once: true, signal });
+      video.addEventListener('canplay', markPlayable, { once: true, signal });
       let mediaRecoveryAttempted = false;
       hls.on(Hls.Events.ERROR, (_, data) => {
         if (!data.fatal || currentRunId !== runId) return;
@@ -347,20 +427,24 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
               data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT ||
               data.details === Hls.ErrorDetails.KEY_LOAD_TIMEOUT
             ) {
-              reportFailure(currentRunId, 'Connection timed out.<br><br>This stream server is not responding and may be offline.', true);
+              const timeoutStatus = data.details === Hls.ErrorDetails.KEY_LOAD_TIMEOUT || isBrowserOffline() ? 'unavailable' : 'offline';
+              reportFailure(currentRunId, 'Connection timed out.<br><br>This stream server is not responding and may be offline.', true, { status: timeoutStatus });
             } else if (data.details === Hls.ErrorDetails.LEVEL_EMPTY_ERROR) {
-              reportFailure(currentRunId, 'This channel is currently off-air.<br><br>The playlist is online, but has no active video segments right now.', true);
+              reportFailure(currentRunId, 'This channel is currently off-air.<br><br>The playlist is online, but has no active video segments right now.', true, { status: 'offline' });
             } else if (data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR) {
               const pathname = getUrlPathname(url);
               if (!pathname.endsWith('.m3u8') && !pathname.endsWith('.m3u')) {
+                mediaAbort?.abort();
+                mediaAbort = null;
                 startMpegTs(url, currentRunId, muted, true);
               } else {
                 reportFailure(currentRunId, 'Invalid stream manifest.<br><br>The server returned an unsupported or non-HLS playlist.', true);
               }
             } else if (httpStatus > 0) {
-              reportFailure(currentRunId, formatHttpError(httpStatus, data.details === Hls.ErrorDetails.KEY_LOAD_ERROR), true);
+              const isKeyErr = data.details === Hls.ErrorDetails.KEY_LOAD_ERROR;
+              reportFailure(currentRunId, formatHttpError(httpStatus, isKeyErr), true, { status: classifyHttpStatus(httpStatus, isKeyErr) });
             } else {
-              reportFailure(currentRunId, 'Failed to load stream...', true, failedUrl, data.details === Hls.ErrorDetails.KEY_LOAD_ERROR);
+              reportFailure(currentRunId, 'Failed to load stream...', true, { diagUrl: failedUrl, isKey: data.details === Hls.ErrorDetails.KEY_LOAD_ERROR });
             }
             break;
           case Hls.ErrorTypes.MEDIA_ERROR:
@@ -393,14 +477,25 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       mediaAbort = new AbortController();
       const { signal } = mediaAbort;
+      let mediaReady = false;
+      const syncNativeHlsStatus = (allowUnknownLive = false) => {
+        if (currentRunId !== runId || !mediaReady) return;
+        const detected = classifyMediaDuration(video, { allowUnknownLive });
+        if (detected) emitStatus(currentRunId, detected);
+      };
       video.src = url;
       video.addEventListener('loadedmetadata', () => {
         if (currentRunId !== runId) return;
+        mediaReady = true;
         onReady?.();
+        syncNativeHlsStatus(false);
         video.play().catch(() => { });
       }, { once: true, signal });
+      video.addEventListener('canplay', () => syncNativeHlsStatus(true), { once: true, signal });
+      video.addEventListener('playing', () => syncNativeHlsStatus(true), { once: true, signal });
+      video.addEventListener('durationchange', () => syncNativeHlsStatus(false), { signal });
       video.addEventListener('error', () => {
-        reportFailure(currentRunId, 'The stream could not be loaded...', true, url, false);
+        reportFailure(currentRunId, 'The stream could not be loaded...', true, { diagUrl: url, isKey: false });
       }, { once: true, signal });
     } else {
       reportFailure(currentRunId, 'Your browser does not support HLS streaming. Try Chrome, Firefox, or Safari.', false);
@@ -412,6 +507,7 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
     if (!video || !channel?.url) return;
     stop();
     const currentRunId = ++runId;
+    emitStatus(currentRunId, 'loading');
     onLoading?.();
 
     const url = normalizeStreamUrl(channel.url);
@@ -438,7 +534,7 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
       let embedUrl = null;
       const muteParam = muted ? '&mute=1' : '';
       const videoIdMatch = url.match(/(?:watch\?v=|youtu\.be\/|embed\/)([a-zA-Z0-9_-]{11})/);
-      const channelIdMatch = url.match(/channel\/([a-zA-Z0-9_-]+)/);
+      const channelIdMatch = url.match(/\/channel\/([a-zA-Z0-9_-]+)/);
       if (videoIdMatch) embedUrl = `https://www.youtube.com/embed/${videoIdMatch[1]}?autoplay=1${muteParam}`;
       else if (channelIdMatch) embedUrl = `https://www.youtube.com/embed/live_stream?channel=${channelIdMatch[1]}&autoplay=1${muteParam}`;
       if (embedUrl && iframe) {
@@ -470,4 +566,4 @@ function createStreamController({ video, iframe, isMultiView = false, getExtensi
   return { play, stop, destroy: stop };
 }
 
-export { detectStreamType, normalizeStreamUrl, createStreamController };
+export { detectStreamType, normalizeStreamUrl, classifyMediaDuration, createStreamController };

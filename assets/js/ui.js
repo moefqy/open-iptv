@@ -69,7 +69,6 @@ function createChannelCard(ch, customPlaylistName, options = {}) {
           <span class="channel-card__initials" aria-hidden="true">${escHtml(initials)}</span>`
       : `<span class="channel-card__initials" style="display:flex;align-items:center;justify-content:center;width:100%;height:100%;" aria-hidden="true">${escHtml(initials)}</span>`
     }
-      <span class="channel-card__live-badge">Live</span>
       ${ch.tags && ch.tags.length > 0 ? `
         <div class="channel-card__img-tags">
           ${ch.tags.map(t => `<span class="channel-card__img-tag">${escHtml(t)}</span>`).join('')}

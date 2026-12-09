@@ -19,6 +19,7 @@ const DOM = {
   themeToggle: $('theme-toggle'),
   // Header
   headerName: $('header-channel-name'),
+  headerLiveBadge: $('header-live-badge'),
   openDrawerBtn: $('open-drawer-btn'),
   mvToggleBtn: $('mv-toggle-btn'),
   // Multi-View
@@ -80,10 +81,10 @@ let mvFocusedSlot = 0;
 let mvSyncingAudio = false;
 let drawerTargetSlot = 0;
 const mvSlots = [
-  { index: 0, channel: null, playlist: null, channels: [] },
-  { index: 1, channel: null, playlist: null, channels: [], el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, controller: null },
-  { index: 2, channel: null, playlist: null, channels: [], el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, controller: null },
-  { index: 3, channel: null, playlist: null, channels: [], el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, controller: null },
+  { index: 0, channel: null, playlist: null, channels: [], status: 'loading' },
+  { index: 1, channel: null, playlist: null, channels: [], status: 'loading', el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, controller: null },
+  { index: 2, channel: null, playlist: null, channels: [], status: 'loading', el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, controller: null },
+  { index: 3, channel: null, playlist: null, channels: [], status: 'loading', el: null, video: null, iframe: null, loadingEl: null, errorEl: null, errorDesc: null, retryBtn: null, barEl: null, emptyEl: null, controller: null },
 ];
 let primaryController = null;
 // Detect Companion Extension when content.js signals ready
@@ -195,6 +196,35 @@ function updateSwitcherControls() {
     DOM.nextBtn.title = nextCh ? `Next: ${nextCh.name}` : 'Next channel';
   }
 }
+// Update the player header status badge from verified runtime stream state
+function updateHeaderStatusBadge(status) {
+  if (!DOM.headerLiveBadge) return;
+  const wrap = DOM.headerLiveBadge.parentElement;
+  const config = {
+    live: { label: 'LIVE', icon: '' },
+    vod: { label: 'VOD', icon: 'fa-solid fa-play' },
+    offline: { label: 'OFFLINE', icon: '' },
+    unavailable: { label: 'UNAVAILABLE', icon: 'fa-solid fa-circle-exclamation' },
+  }[status];
+  if (!config) {
+    DOM.headerLiveBadge.hidden = true;
+    if (wrap) wrap.hidden = true;
+    return;
+  }
+  DOM.headerLiveBadge.innerHTML = config.icon
+    ? `<i class="${config.icon}" aria-hidden="true"></i>${config.label}`
+    : config.label;
+  DOM.headerLiveBadge.className = `player-header-live${status !== 'live' ? ` is-${status}` : ''}`;
+  DOM.headerLiveBadge.hidden = false;
+  if (wrap) wrap.hidden = false;
+}
+// Record verified runtime status for a slot and refresh header when focused
+function handleSlotStatusChange(slotIndex, status) {
+  const slot = mvSlots[slotIndex];
+  if (!slot) return;
+  slot.status = status || 'loading';
+  if (slotIndex === mvFocusedSlot) updateHeaderStatusBadge(slot.status);
+}
 // Sync header, channel info, favorite button, and EPG to the focused slot
 function syncFocusedMetadata(slotIndex) {
   const slot = mvSlots[slotIndex];
@@ -205,6 +235,7 @@ function syncFocusedMetadata(slotIndex) {
   document.title = `${slot.channel.name} | Open IPTV`;
   syncFavoriteButton();
   populateHeader(slot.channel);
+  updateHeaderStatusBadge(slot.status);
   populateInfoPanel(slot.channel);
   updateSwitcherControls();
   resetEpgPanel();
@@ -272,6 +303,8 @@ function setFocusedSlot(slotIndex, { toggleMuteIfSame = false } = {}) {
 // Stop playback and release active stream engine resources on primary Slot 0
 function stopPrimaryPlayback() {
   primaryController?.stop();
+  mvSlots[0].status = 'loading';
+  if (mvFocusedSlot === 0) updateHeaderStatusBadge('loading');
   hideLoading();
   hideError();
 }
@@ -279,6 +312,8 @@ function stopPrimaryPlayback() {
 function stopSecondarySlotPlayback(slot) {
   if (!slot) return;
   slot.controller?.stop();
+  slot.status = 'loading';
+  if (mvFocusedSlot === slot.index) updateHeaderStatusBadge('loading');
   slot.loadingEl?.classList.add('hidden');
   slot.errorEl?.classList.remove('visible');
 }
@@ -357,6 +392,7 @@ function ensureSecondarySlotDom(index) {
       slot.errorEl?.classList.remove('visible');
     },
     onReady: () => slot.loadingEl?.classList.add('hidden'),
+    onStatusChange: status => handleSlotStatusChange(index, status),
     onError: (msg, showRetry) => showSecondarySlotError(slot, msg, showRetry),
     onErrorUpdate: msg => { if (slot.errorDesc) slot.errorDesc.innerHTML = msg; },
   });
@@ -379,6 +415,7 @@ function destroySecondarySlot(index) {
   slot.channel = null;
   slot.playlist = null;
   slot.channels = [];
+  slot.status = 'loading';
   slot.el = null;
   slot.video = null;
   slot.iframe = null;
@@ -454,6 +491,7 @@ function assignChannelToSlot(slotIndex, channel, playlist, channels) {
     mvSlots[0].channel = channel;
     mvSlots[0].playlist = playlist;
     mvSlots[0].channels = channels;
+    mvSlots[0].status = 'loading';
     if (mvLayout === 1) {
       loadChannelIntoPlayer(channel, playlist, channels, { pushHistory: true });
       return;
@@ -473,6 +511,7 @@ function assignChannelToSlot(slotIndex, channel, playlist, channels) {
   slot.channel = channel;
   slot.playlist = playlist;
   slot.channels = channels;
+  slot.status = 'loading';
   ensureSecondarySlotDom(slotIndex);
   startSecondarySlotPlayback(slot);
   if (!mvSlots[mvFocusedSlot]?.channel) {
@@ -518,6 +557,7 @@ function loadChannelIntoPlayer(channel, playlist, channels, { pushHistory = fals
   mvSlots[0].channel = channel;
   mvSlots[0].playlist = playlist;
   mvSlots[0].channels = channels;
+  mvSlots[0].status = 'loading';
   mvFocusedSlot = 0;
   if (pushHistory && playlist?.slug) {
     const nextDepth = inPlayerNavDepth + 1;
@@ -1201,6 +1241,7 @@ function getPrimaryController() {
       getExtensionReady: () => isExtensionReady,
       onLoading: showLoading,
       onReady: hideLoading,
+      onStatusChange: status => handleSlotStatusChange(0, status),
       onError: (msg, showRetry) => showPlayerError(msg, showRetry),
       onErrorUpdate: msg => { if (DOM.errorDesc) DOM.errorDesc.innerHTML = msg; },
       onToast: showToast,
