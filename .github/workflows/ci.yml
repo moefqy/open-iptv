@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  syntax-and-integrity:
+    name: Syntax & Asset Integrity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Check JavaScript syntax
+        run: |
+          while IFS= read -r file; do
+            if ! node --input-type=module --check < "$file"; then
+              echo "Syntax error in: $file" >&2
+              exit 1
+            fi
+          done < <(find assets tests -name "*.js" | sort)
+      - name: Verify SPA fallback (404.html) matches player.html
+        run: diff -u player.html 404.html
+      - name: Verify local asset references in HTML
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+
+          for (const page of ['index.html', 'player.html', '404.html']) {
+            const html = fs.readFileSync(page, 'utf8');
+            const refs = [...html.matchAll(/(?:href|src)="(\/assets\/[^"?#]+)(?:[?#][^"]*)?"/g)].map(m => m[1]);
+            const missing = refs.filter(ref => !fs.existsSync(ref.slice(1)));
+            if (missing.length > 0) {
+              console.error(`Missing local asset references in ${page}:`, missing);
+              process.exit(1);
+            }
+            console.log(`Verified ${refs.length} local asset references in ${page}.`);
+          }
+          JS
+
+  test:
+    name: Unit Tests (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["22", "24"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node-version }}
+          package-manager-cache: false
+      - name: Run unit test suite
+        run: node tests/run-all.js
